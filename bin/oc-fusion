@@ -731,6 +731,23 @@ except Exception: pass' 2>/dev/null)
     else
       echo "rtk       MISSING: brew install rtk (or cargo install --git https://github.com/rtk-ai/rtk)"
     fi
+    # The newest usage rows must name their session. Older rows do not count,
+    # so the warning clears once the plugin writes complete rows again.
+    if [ -f "$PWD/.fusion/usage.jsonl" ]; then
+      tail -n 20 "$PWD/.fusion/usage.jsonl" | python3 -c '
+import json, sys
+rows = []
+for line in sys.stdin:
+    try: rows.append(json.loads(line))
+    except json.JSONDecodeError: pass
+if rows and not rows[-1].get("session"):
+    n = sum(1 for r in rows if not r.get("session"))
+    print(f"usage     WARN: the newest row has no session ({n} of the last {len(rows)} have none).")
+    print("          Update oc-fusion, restart opencode, then run one prompt and check again.")
+elif rows:
+    print("usage     ok: the newest row names its session.")
+'
+    fi
     # The opencode v2 background server: started from this harness, newer
     # than every config and plugin file, and fusion and rtk active here.
     if command -v python3 >/dev/null; then
@@ -763,8 +780,13 @@ with open(path) as fh:
         try: rows.append(json.loads(line))
         except json.JSONDecodeError: pass
 
+# Rows with no session carry no agent, model or tokens: leave them out.
+blank = sum(1 for r in rows if not r.get("session"))
+rows = [r for r in rows if r.get("session")]
+if blank:
+    print(f"left out {blank} rows with no session")
 if not rows:
-    print("usage log exists but has no readable lines"); sys.exit(0)
+    print("usage log exists but has no usable lines"); sys.exit(0)
 
 by_agent = defaultdict(lambda: [0,0,0,0.0,0])  # in, out, reasoning, cost, msgs
 for r in rows:

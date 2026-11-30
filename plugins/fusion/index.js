@@ -2929,12 +2929,19 @@ const setupV2 = async (ctx) => {
   // agent+model, session.step.ended has the final tokens+cost. One line per
   // step (one model call). Title/compaction aux usage arrives as
   // session.usage.recorded and is logged under the source name.
+  //
+  // The host delivers { id, type, data, location? }: the fields are under
+  // data. Each project has its own plugin instance and every instance gets
+  // every event. The slot gate needs them all (the backend is shared), but
+  // usage and notices belong only to the project that ran the step.
+  const sessionDir = new Map(); // sessionID -> directory, for events with no location
   const stepMeta = new Map(); // assistantMessageID -> {session, agent, model}
   const seenSteps = new Set();
   const usageCtl = new AbortController();
   const usageLoop = (async () => {
     try {
-      for await (const event of ctx.event.subscribe({ signal: usageCtl.signal })) {
+      for await (const { type, data, location } of ctx.event.subscribe({ signal: usageCtl.signal })) {
+        const event = { ...data, type };
         // Slot gate feed: the session tree and when each run starts and ends.
         if (event.sessionID) {
           if (event.type === "session.created") slotGate.created(event.sessionID, event.parentID);
@@ -2942,7 +2949,14 @@ const setupV2 = async (ctx) => {
           else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)) slotGate.ended(event.sessionID);
           else slotGate.activity(event.sessionID);
           if (event.type === "session.step.started" && event.agent) slotAgent.set(event.sessionID, String(event.agent));
+          if (location?.directory) {
+            sessionDir.delete(event.sessionID); // re-insert, so the oldest key is the least recent
+            sessionDir.set(event.sessionID, location.directory);
+            if (sessionDir.size > 2000) sessionDir.delete(sessionDir.keys().next().value);
+          }
         }
+        const eventDir = location?.directory ?? sessionDir.get(event.sessionID);
+        if (eventDir && eventDir !== directory) continue;
         if (event.type === "session.step.started") {
           stepMeta.set(event.assistantMessageID, {
             session: event.sessionID,

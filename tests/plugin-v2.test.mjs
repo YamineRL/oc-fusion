@@ -115,6 +115,7 @@ function fakeCtx(dir, seed = {}) {
   const hooks = new Map(); // "tool:execute.before" | "session:compaction" | ... -> [{cb, opts}]
   const transforms = { agent: [], model: [], mcp: [], tool: [] };
   const eventQueue = [];
+  let eventSeq = 0;
   const eventWaiters = [];
 
   const agentDefaults = (id) => ({ id, mode: "primary", request: { settings: {}, headers: {}, body: {} }, permissions: [] });
@@ -275,7 +276,18 @@ function fakeCtx(dir, seed = {}) {
     rpc: (method, input, callCtx = { error: (type, message, data) => ({ __rpcError: true, type, message, data }) }) =>
       rpcServices.get("fusion")?.handlers?.[method]?.(input ?? {}, callCtx),
     rebuild,
-    emit: (ev) => (eventWaiters.length ? eventWaiters.shift()(ev) : eventQueue.push(ev)),
+    // Wraps a payload as opencode 2.3.2 and 2.4.1 deliver it (captured from
+    // event.subscribe() in a plugin): the fields are under `data`. Execution
+    // events carry no location. Every project's plugin gets every event.
+    // session.usage.recorded was not captured, so it gets no location here:
+    // the plugin must then use the one from the session's earlier events.
+    emit: ({ type, ...data }, directory = ctx.location.directory) => {
+      const ev = { id: `evt_${++eventSeq}`, created: 1796041041874, type, data };
+      if (!/^session\.(execution|usage)\./.test(type)) ev.location = { directory };
+      if (type === "session.created") data.location = { directory };
+      if (eventWaiters.length) eventWaiters.shift()(ev);
+      else eventQueue.push(ev);
+    },
     fire: async (name, event) => {
       for (const { cb } of hooks.get(name) ?? []) await cb(event);
     },
@@ -1049,18 +1061,41 @@ test("step events write usage lines with agent+model attribution", async () => {
 
   h.emit({ type: "session.step.started", sessionID: "s9", assistantMessageID: "am1", agent: "grunt", model: { providerID: "llamacpp", id: "fusion-sidekick" }, started: 1 });
   h.emit({ type: "session.step.ended", sessionID: "s9", assistantMessageID: "am1", finish: "stop", cost: 0, tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 3, write: 1 } } });
+  h.emit({ type: "session.step.started", sessionID: "s9", assistantMessageID: "am2", agent: "grunt", model: { providerID: "llamacpp", id: "fusion-sidekick" }, started: 2 });
+  h.emit({ type: "session.step.ended", sessionID: "s9", assistantMessageID: "am2", finish: "stop", cost: 0, tokens: { input: 20, output: 6, reasoning: 0, cache: { read: 0, write: 0 } } });
   h.emit({ type: "session.usage.recorded", sessionID: "s9", source: "title", cost: 0.001, tokens: { input: 3, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } });
 
-  for (let i = 0; i < 50 && usageLines(dir).length < 2; i++) await settle();
+  for (let i = 0; i < 50 && usageLines(dir).length < 3; i++) await settle();
   const lines = usageLines(dir);
-  assert.equal(lines.length, 2);
+  assert.equal(lines.length, 3);
+  assert.deepEqual(lines.map((l) => l.session), ["s9", "s9", "s9"]);
+  assert.deepEqual(lines.map((l) => l.message), ["am1", "am2", undefined]);
   assert.equal(lines[0].agent, "grunt");
   assert.equal(lines[0].model, "llamacpp/fusion-sidekick");
   assert.equal(lines[0].in, 10);
   assert.equal(lines[0].out, 5);
   assert.equal(lines[0].reasoning, 2);
   assert.equal(lines[0].cache_read, 3);
-  assert.equal(lines[1].agent, "title");
+  assert.equal(lines[1].in, 20);
+  assert.equal(lines[2].agent, "title");
+});
+
+test("a project logs only its own usage when the server also runs another project", async () => {
+  const dir = makeDir();
+  const other = makeDir();
+  const h = fakeCtx(dir);
+  await fusion.setup(h.ctx);
+
+  for (const [sid, directory] of [["s-other", other], ["s-own", dir]]) {
+    const step = { sessionID: sid, assistantMessageID: `am-${sid}` };
+    h.emit({ type: "session.step.started", ...step, agent: "grunt", model: { providerID: "fake", id: "m1" } }, directory);
+    h.emit({ type: "session.step.ended", ...step, finish: "stop", cost: 0, tokens: { input: 1, output: 1 } }, directory);
+    h.emit({ type: "session.usage.recorded", sessionID: sid, source: "title", cost: 0, tokens: { input: 1, output: 1 } }, directory);
+  }
+
+  // The own-project events come last, so the others were handled by then.
+  for (let i = 0; i < 50 && !usageLines(dir).some((l) => l.session === "s-own" && l.agent === "title"); i++) await settle();
+  assert.deepEqual(usageLines(dir).map((l) => [l.session, l.agent]), [["s-own", "grunt"], ["s-own", "title"]]);
 });
 
 // -------------------------------------------------- shared-callID queues
