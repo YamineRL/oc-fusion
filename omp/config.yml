@@ -1,0 +1,39 @@
+# Copy to ~/.omp/agent/config.yml.
+# Every role points to the same loaded model ID with different effort tiers so
+# subagents, titles, and vision calls never trigger a GPU model swap.
+symbolPreset: unicode
+composer:
+  shape: rule
+  predictions: false
+update:
+  auto: false
+setupVersion: 3
+modelRoles:
+  default: llm-swap/swift-qwen4-35b-a3b-strata:xhigh
+  smol: llm-swap/swift-qwen4-35b-a3b-strata:low
+  vision: llm-swap/swift-qwen4-35b-a3b-strata:high
+task:
+  maxRecursionDepth: 0
+  maxConcurrency: 2
+  speculativeLaunch: false
+  eager: default
+  agentModelOverrides:
+    scout: llm-swap/swift-qwen4-35b-a3b-strata:low
+    sonic: llm-swap/swift-qwen4-35b-a3b-strata:low
+    task: llm-swap/swift-qwen4-35b-a3b-strata:high
+    reviewer: llm-swap/swift-qwen4-35b-a3b-strata:xhigh
+    security-reviewer: llm-swap/swift-qwen4-35b-a3b-strata:xhigh
+providers:
+  maxInFlightRequests:
+    llm-swap: 2
+  streamIdleTimeoutSeconds: 900
+compaction:
+  thresholdTokens: 116000
+  asyncEnabled: false
+tools:
+  speculativeExecution:
+    enabled: false
+defaultThinkingLevel: auto
+recap:
+  enabled: false
+steeringMode: one-at-a-time

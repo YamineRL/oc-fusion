@@ -1,5 +1,43 @@
 # oc-fusion
 
+A local-first coding agent stack built around inference you already own:
+**primary setup for [omp](https://github.com/can1357/oh-my-pi) (oh-my-pi)** on
+Strata + `llama-swap` + `strata-gate`, plus the legacy two-tier
+[opencode](https://opencode.ai) harness below.
+
+## Primary setup: omp + Strata + llama-swap + strata-gate
+
+The current daily-driver configuration runs `omp` directly against a single
+16 GB AMD GPU (tested on an RX 6800, `gfx1030`, 32+ GB RAM) serving
+`Swift-Qwen4-35B-A3B-GSQ-RCO` IQ3_S on Strata `q4_lite` at 109K context
+(`111616` tokens) with MTP drafting and CPU vision:
+
+- **75 to 88 tok/s decode** and **~1,213 tok/s prefill** on 16 GB VRAM
+  (2.3x to 3.1x faster decode than `llama.cpp --n-cpu-moe 8`, with 9,974 /
+  10,240 experts resident in VRAM via `--kv-resident 20480` and
+  `--vram-reserve-mib 150`).
+- **Zero cross-client GPU swaps:** every `omp` role (`default`, `smol`,
+  `vision`, and subagent overrides) targets the same loaded model ID with
+  per-role reasoning effort (`:low`, `:high`, `:xhigh`).
+- **2-way agent/subagent concurrency** without `--batch 2` VRAM loss:
+  `strata-gate` (`gate/gate.mjs`, port `8082`) serializes overlapping LLM turns
+  with SSE keepalives, while Strata's built-in 4-slot RAM conversation cache
+  (`--conversation-cache-min-tokens 2048`) parks and restores long chats in
+  ~25 to 60 ms.
+- **No idle cache eviction:** omitting `ttl` on the primary `llama-swap` entry
+  keeps the model and conversation cache warm between turns, and matching
+  Strata's `model_name` to the `llama-swap` model ID keeps telemetry clean.
+
+See [omp/README.md](omp/README.md) for the full guide, measured benchmarks, and
+anonymized templates ([omp/models.yml](omp/models.yml),
+[omp/config.yml](omp/config.yml),
+[omp/llama-swap.config.yaml](omp/llama-swap.config.yaml),
+[omp/strata-swift-qwen4-iq3s.json](omp/strata-swift-qwen4-iq3s.json)).
+
+---
+
+## Legacy setup: two-tier opencode harness
+
 A two-tier coding harness for [opencode](https://opencode.ai), built around
 local inference you already own.
 

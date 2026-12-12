@@ -1,0 +1,32 @@
+# Copy to ~/.omp/agent/models.yml (on both the GPU box and any laptop connected
+# over an SSH tunnel forwarding 127.0.0.1:8082). Replace YOUR_LOCAL_API_KEY.
+providers:
+  llm-swap:
+    baseUrl: http://127.0.0.1:8082/v1
+    api: openai-completions
+    apiKey: YOUR_LOCAL_API_KEY
+    models:
+      - id: swift-qwen4-35b-a3b-strata
+        name: Swift Qwen4 35B-A3B GSQ-RCO IQ3_S Strata (109K, MTP, vision)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 111616
+        maxTokens: 32768
+      - id: qwen4-35b-a3b-gsq-strata
+        name: Qwen4 35B-A3B GSQ-RCO IQ3_XXS Strata (109K, MTP, vision)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 111616
+        maxTokens: 32768
+      - id: qwen4-35b-a3b-balanced
+        name: Qwen4 35B-A3B Balanced Strata (109K, MTP, vision)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 111616
+        maxTokens: 32768
+      - id: qwen3.8-flash-next-iq3_xxs
+        name: Qwen3.8 Flash Next IQ3_XXS Strata (96K)
+        reasoning: true
+        input: [text]
+        contextWindow: 98304
+        maxTokens: 32768

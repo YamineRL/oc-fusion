@@ -1,0 +1,70 @@
+# Anonymized llama-swap config template for a single 16 GB AMD GPU (gfx1030).
+# Flow: clients -> strata-gate (:8082) -> llama-swap (:8091) -> Strata backends.
+# Replace /path/to/Strata and /path/to/Strata-data with your local paths.
+
+healthCheckTimeout: 600
+unloadTimeout: 30
+logToStdout: "proxy,upstream"
+sendLoadingState: true
+
+# Probe paths never trigger a model load when a backend is stopped.
+upstream:
+  ignorePaths:
+    - '.*\.(js|json|css|png|gif|jpg|jpeg|ico|txt)$'
+    - '^/health$'
+    - '^/status$'
+    - '^/slots$'
+    - '^/props$'
+    - '^/metrics$'
+    - '^/settings$'
+    - '^/$'
+
+models:
+  # Primary daily driver: Swift Qwen4 35B-A3B GSQ-RCO IQ3_S on Strata q4_lite.
+  # No ttl: stays resident so the warm conversation cache is not evicted idle.
+  "swift-qwen4-35b-a3b-strata":
+    name: "Swift Qwen4 35B-A3B GSQ-RCO IQ3_S 109K (Strata, MTP, vision)"
+    cmd: >
+      sh -c 'cd /path/to/Strata/terminal &&
+      exec /path/to/Strata/.venv/bin/python
+      serve/server.py --engine strata --config strata-qwen4-35b-a3b-gsq-rco-iq3_s.json --port 8105'
+    proxy: http://127.0.0.1:8105
+    checkEndpoint: /health
+
+  # Fallback: ISTA Qwen4 35B-A3B GSQ-RCO IQ3_XXS on Strata q4_lite (100% experts in VRAM with --kv-resident 32768).
+  "qwen4-35b-a3b-gsq-strata":
+    name: "Qwen4 35B-A3B GSQ-RCO IQ3_XXS 109K (Strata, MTP, vision)"
+    cmd: >
+      sh -c 'cd /path/to/Strata/terminal &&
+      exec /path/to/Strata/.venv/bin/python
+      serve/server.py --engine strata --config strata-qwen4-35b-a3b-gsq-rco-iq3_xxs.json --port 8103'
+    proxy: http://127.0.0.1:8103
+    checkEndpoint: /health
+    ttl: 1800
+
+  # Optional: Qwen4 35B-A3B Balanced .strata pack (4.85 bpw experts, spills to pinned RAM on 16 GB).
+  "qwen4-35b-a3b-balanced":
+    name: "Qwen4 35B-A3B Balanced 109K (Strata, MTP, vision)"
+    cmd: >
+      sh -c 'cd /path/to/Strata/terminal &&
+      exec /path/to/Strata/.venv/bin/python
+      serve/server.py --engine strata --config strata-qwen4-35b-a3b-balanced.json --port 8104'
+    proxy: http://127.0.0.1:8104
+    checkEndpoint: /health
+    ttl: 1800
+
+  # Optional: Qwen3.8 Flash Next IQ3_XXS on the local HIP engine (retune rocBLAS after ROCm updates).
+  "qwen3.8-flash-next-iq3_xxs":
+    name: "Strata IQ3_XXS (Qwen3.8 Flash Next)"
+    cmd: >
+      sh -c 'cd /path/to/Strata/terminal &&
+      exec /path/to/Strata/.venv/bin/python
+      serve/server.py --engine strata --config strata-iq3_xxs.json --port 8092'
+    proxy: http://127.0.0.1:8092
+    checkEndpoint: /health
+    env:
+      - "STRATA_IO_PREFETCH=1"
+      - "STRATA_IO_PF_STAGE=1"
+      - "STRATA_HIP_PROMPT_F16=1"
+      - "STRATA_RDNA2_SGEMM=1"
+      - "STRATA_ROCBLAS_TUNING=/path/to/Strata-data/rocblas/gfx1030-rocblas-5.8.0.txt"

@@ -33,12 +33,20 @@
 // GET /status is passed to the loaded Strata with the gate queue added to
 // "busy"/"queued", so existing idle checks see queued work; with no model or
 // a non-Strata model loaded the gate writes the same shape itself.
-// GET /gate/status shows the queue and the loaded model.
+// GET /gate/status shows the queue and the loaded model, and `recent`: the
+// last RECENT_KEPT requests with their start, end and `kind`.
+//
+// Kind (optional, GATE_MARK_COMPACTION=0 turns it off): "compaction" when
+// the request's last message carries one of GATE_COMPACTION_MARKERS (a "|"
+// list; the default is opencode v2's compaction instruction), else "chat".
+// Dashboards such as gpuctl read it to label summary requests. Clients that
+// are not opencode just never match.
 
 import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 
 const env = process.env;
 const LISTEN_HOST = env.GATE_HOST || '127.0.0.1';
@@ -48,8 +56,19 @@ const UP_PORT = Number(env.GATE_UPSTREAM_PORT || 8091);
 const OPENCODE_URL = env.GATE_OPENCODE_URL || 'http://127.0.0.1:4095';
 const SEATS_DIR = env.GATE_SEATS_DIR || '';
 const OWNER_GRACE_MS = Number(env.OWNER_GRACE_S ?? 180) * 1000;
+const FOLLOW_LOADED = env.GATE_FOLLOW_LOADED !== '0';
+// A running request that sends no byte for this long is dead: its slot is
+// freed, its upstream and client sockets are closed. 0 turns it off. Long
+// prefills and model loads send nothing for minutes, so keep it generous.
+const STALL_MS = Number(env.GATE_STALL_S ?? 1500) * 1000;
 const KEEPALIVE_MS = Number(env.GATE_KEEPALIVE_S ?? 15) * 1000;
 const RUNNING_POLL_MS = Number(env.GATE_RUNNING_POLL_MS ?? 1500);
+const MARK_COMPACTION = env.GATE_MARK_COMPACTION !== '0';
+const COMPACTION_MARKERS = (env.GATE_COMPACTION_MARKERS
+  || 'Do not mention the summary process or that context was compacted.'
+  + '|Provide a detailed prompt for continuing our conversation above.')
+  .split('|').map((m) => m.trim()).filter(Boolean);
+const RECENT_KEPT = 50;
 
 // llama-swap's model-dispatched routes: a request to one of these names a
 // model and can start a swap, so it goes through the gate queue.
@@ -75,7 +94,7 @@ function isSwapPath(p) {
 
 const log = (...a) => console.log('[gate]', ...a);
 
-// ── seat agents: the file names in bureau/seats, plus GATE_SEAT_AGENTS ──
+// -- seat agents: the file names in GATE_SEATS_DIR, plus GATE_SEAT_AGENTS --
 function seatAgents() {
   const names = new Set((env.GATE_SEAT_AGENTS || '').split(',').map((s) => s.trim()).filter(Boolean));
   try {
@@ -101,16 +120,24 @@ async function sessionAgent(sid) {
   return agent;
 }
 
+// The client name gpuctl shows: X-Strata-Client if the client sends it
+// (an assistant gateway and plain CLI send the same OpenAI/Python User-Agent), else the
+// User-Agent, cut to 40 characters.
+function clientName(req) {
+  const named = String(req.headers['x-strata-client'] || '').trim();
+  return (named || req.headers['user-agent'] || '').slice(0, 40);
+}
+
 async function classify(req) {
   const explicit = String(req.headers['x-strata-class'] || '').toLowerCase();
-  if (explicit === 'seat' || explicit === 'owner') return { cls: explicit, who: `header` };
+  if (explicit === 'seat' || explicit === 'owner') return { cls: explicit, who: clientName(req) || 'header' };
   const sid = req.headers['x-opencode-session'];
   if (sid) {
     const agent = await sessionAgent(String(sid));
     if (agent && seats.has(agent)) return { cls: 'seat', who: `${agent} ${sid}` };
     return { cls: 'owner', who: `${agent || 'session'} ${sid}` };
   }
-  return { cls: 'owner', who: req.headers['user-agent']?.slice(0, 40) || 'client' };
+  return { cls: 'owner', who: clientName(req) || 'client' };
 }
 
 // ── loaded model: llama-swap's /running is the truth ──
@@ -162,19 +189,86 @@ function pickNext() {
     i = 0;
   }
   const [job] = queue.splice(i, 1);
-  running = { cls: job.cls, who: job.who, model: job.model, since: Date.now(), id: job.id };
+  running = { cls: job.cls, who: job.who, model: job.model, kind: job.kind, since: Date.now(), id: job.id, last: Date.now(), kill: null };
+  remember(job, running.since);
   if (job.cls === 'owner') lastOwnerAt = Date.now();
   const waited = Math.round((Date.now() - job.enq) / 1000);
-  log(`start #${job.id} ${job.cls} model=${job.model} (${job.who}) waited ${waited}s, queue owner ${count('owner')} seat ${count('seat')}`);
+  log(`start #${job.id} ${job.cls}${job.kind === 'compaction' ? ' compaction' : ''} model=${job.model} (${job.who}) waited ${waited}s, queue owner ${count('owner')} seat ${count('seat')}`);
   job.start();
 }
 
 function release(id) {
   if (!running || running.id !== id) return;
   if (running.cls === 'owner') lastOwnerAt = Date.now();
+  const r = recent.find((x) => x.id === id);
+  if (r) r.end = Date.now();
   log(`end #${id} ${running.cls} model=${running.model} after ${Math.round((Date.now() - running.since) / 1000)}s`);
   running = null;
   setImmediate(pickNext);
+}
+
+// Free a slot whose request can no longer finish: the client socket is gone,
+// or nothing has arrived from upstream for STALL_MS. (2026-11-04: request #96
+// held the slot 2 h after Strata went idle, and every other client queued.)
+function touchRunning(id) { if (running && running.id === id) running.last = Date.now(); }
+function sweepRunning() {
+  if (!running) return;
+  const idleMs = Date.now() - running.last;
+  if (STALL_MS > 0 && idleMs > STALL_MS) {
+    const { id, cls, who, model } = running;
+    addEvent({ kind: 'stall', id, cls, who, model, idle_s: Math.round(idleMs / 1000) });
+    log(`STALL #${id} ${cls} (${who}) model=${model}: no bytes for ${Math.round(idleMs / 1000)}s, freeing the slot`);
+    try { running.kill?.(); } catch { /* already closed */ }
+    release(id);
+  }
+}
+setInterval(sweepRunning, Number(env.GATE_SWEEP_MS ?? 10_000)).unref();
+
+// Only the newest message counts: a conversation that merely quotes the
+// marker (someone reading opencode's source) is not a compaction.
+function lastMessageText(j) {
+  const list = Array.isArray(j?.messages) ? j.messages
+    : Array.isArray(j?.input) ? j.input
+    : typeof j?.prompt === 'string' ? [j.prompt] : [];
+  const last = list[list.length - 1];
+  if (last === undefined) return '';
+  return typeof last === 'string' ? last : JSON.stringify(last);
+}
+function requestKind(j) {
+  if (!MARK_COMPACTION) return null;
+  const text = lastMessageText(j);
+  return COMPACTION_MARKERS.some((m) => text.includes(m)) ? 'compaction' : 'chat';
+}
+
+// ── model lock + load audit (2026-11-03) ──
+// Lock file (GATE_LOCK_FILE, default ~/.config/strata-gate/lock), read on
+// every request so a change needs no restart:
+//   missing or empty  no lock
+//   <model id>        a request that names any OTHER model gets 409
+//   none              every request that would start a load gets 409
+//                     (model differs from the loaded one, or nothing is loaded)
+// `events` lists the last 50 requests that would load or swap a model, or were
+// blocked: time, kind (load|swap|blocked), who, model, from, path. gpuctl shows it.
+const LOCK_FILE = env.GATE_LOCK_FILE || path.join(os.homedir(), '.config/strata-gate/lock');
+function readLock() {
+  try { return fs.readFileSync(LOCK_FILE, 'utf8').trim() || null; } catch { return null; }
+}
+const events = [];
+function addEvent(e) {
+  events.unshift({ t: Date.now(), ...e });
+  events.length = Math.min(events.length, 50);
+}
+function lockVerdict(model) {
+  const lock = readLock();
+  if (!lock || !model) return { lock, blocked: false };
+  if (lock === 'none') return { lock, blocked: model !== loadedModel };
+  return { lock, blocked: model !== lock };
+}
+
+const recent = [];
+function remember(job, startedAt) {
+  recent.unshift({ id: job.id, cls: job.cls, kind: job.kind, model: job.model, who: job.who, start: startedAt, end: null });
+  recent.length = Math.min(recent.length, RECENT_KEPT);
 }
 
 const count = (cls) => queue.filter((q) => q.cls === cls).length;
@@ -188,6 +282,10 @@ function statusJson() {
     seats_held_for_s: Math.max(0, Math.round((lastOwnerAt + OWNER_GRACE_MS - now) / 1000)),
     loaded_model: loadedModel,
     seat_agents: [...seats],
+    mark_compaction: MARK_COMPACTION,
+    lock: readLock(),
+    events,
+    recent,
   };
 }
 
@@ -271,11 +369,13 @@ async function healthMerged(req, res) {
 async function gated(req, res, forcedModel) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
-  const body = Buffer.concat(chunks);
+  let body = Buffer.concat(chunks);
   let stream = false;
   let model = forcedModel ?? null;
+  let kind = null;
   try {
     const j = JSON.parse(body);
+    kind = requestKind(j);
     stream = j.stream === true;
     if (!forcedModel && typeof j.model === 'string') model = j.model;
   } catch { /* not JSON */ }
@@ -285,10 +385,37 @@ async function gated(req, res, forcedModel) {
   const anthropic = req.url.split('?')[0] === '/v1/messages';
   const { cls, who } = await classify(req);
   const id = nextId++;
+  // omp side calls (smol role: titles and the like) name the config default
+  // model, not the session's model, and send no tools. Run them on the loaded
+  // model so they never swap. Chat turns carry tools and still swap.
+  // GATE_FOLLOW_LOADED=0 turns this off.
+  if (FOLLOW_LOADED && loadedModel && model && model !== loadedModel && !forcedModel
+      && /^omp\//.test(req.headers['user-agent'] || '')) {
+    try {
+      const j = JSON.parse(body);
+      if (!Array.isArray(j.tools) || j.tools.length === 0) {
+        log(`FOLLOW #${id} ${cls} (${who}) side call asked for model=${model}, sent to loaded=${loadedModel}`);
+        j.model = loadedModel;
+        model = loadedModel;
+        body = Buffer.from(JSON.stringify(j));
+        req.headers['content-length'] = String(body.length);
+      }
+    } catch { /* not JSON: leave it */ }
+  }
+  const verdict = lockVerdict(model);
+  if (verdict.blocked) {
+    addEvent({ kind: 'blocked', id, cls, who, model, from: loadedModel, path: req.url.split('?')[0], lock: verdict.lock });
+    log(`BLOCKED #${id} ${cls} (${who}) asked for model=${model}: lock=${verdict.lock}, loaded=${loadedModel}`);
+    return fail(res, 409, `strata-gate: model ${model} is blocked by the gate lock (${verdict.lock}); loaded: ${loadedModel}`);
+  }
+  if (model && model !== loadedModel) {
+    addEvent({ kind: loadedModel ? 'swap' : 'load', id, cls, who, model, from: loadedModel, path: req.url.split('?')[0] });
+    log(`${loadedModel ? 'SWAP' : 'LOAD'} #${id} ${cls} (${who}) asked for model=${model}, loaded=${loadedModel}`);
+  }
   let gone = false;
   let keepalive = null;
 
-  const job = { cls, who, model, enq: Date.now(), id, start: null };
+  const job = { cls, who, model, kind, enq: Date.now(), id, start: null };
   res.on('close', () => {
     gone = true;
     clearInterval(keepalive);
@@ -312,6 +439,8 @@ async function gated(req, res, forcedModel) {
     clearInterval(keepalive);
     if (gone) { release(id); return; }
     const up = upstream(req, body, (ur) => {
+      touchRunning(id);
+      ur.on('data', () => touchRunning(id));
       if (!res.headersSent) {
         res.writeHead(ur.statusCode, ur.headers);
         ur.pipe(res);
@@ -337,6 +466,7 @@ async function gated(req, res, forcedModel) {
       else fail(res, 502, `strata-gate: llama-swap (:${UP_PORT}) is not answering: ${e.code || e.message}`);
       release(id);
     });
+    if (running && running.id === id) running.kill = () => { up.destroy(); if (!res.writableEnded) res.destroy(); };
     res.on('close', () => { up.destroy(); release(id); });
   };
 
