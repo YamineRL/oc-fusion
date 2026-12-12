@@ -40,7 +40,7 @@ http.createServer((req, res) => {
 
 // A stub "background server": one sleep process (pid and start time are
 // real, environ controllable) plus a detached HTTP stub.
-async function makeServer(root, { sessions = {}, plugins = [], env = {}, exe = "sleep" } = {}) {
+async function makeServer(root, { sessions = {}, plugins = [], env = {}, exe = "sleep", exeArgs = ["300"] } = {}) {
   const stubJs = path.join(root, "stub-server.mjs");
   const portFile = path.join(root, "stub-port");
   fs.writeFileSync(stubJs, STUB_SERVER);
@@ -53,7 +53,7 @@ async function makeServer(root, { sessions = {}, plugins = [], env = {}, exe = "
     },
     stdio: "ignore",
   });
-  const fakePid = spawn(exe, ["300"], { env: { ...process.env, ...env } });
+  const fakePid = spawn(exe, exeArgs, { env: { ...process.env, ...env } });
   for (let i = 0; i < 100 && !fs.existsSync(portFile); i++) {
     await new Promise((r) => setTimeout(r, 20));
   }
@@ -213,19 +213,21 @@ test("ensure: no service.json means opencode will start a fresh server; nothing 
 
 test("check: a server whose opencode binary was upgraded away is stale", async () => {
   // brew upgrade swaps the binary and touches no config file, so only the
-  // executable shows it. The fake server is a copy of sleep named opencode,
-  // deleted after start (Linux shows "(deleted)"; macOS shows a path that is
+  // executable shows it. Copy node (not sleep: uutils coreutils on Ubuntu is
+  // a multi-call binary that exits if argv[0] is renamed to opencode) and
+  // delete it after start (Linux shows "(deleted)"; macOS shows a path that is
   // no longer the opencode on PATH).
   const w = makeWorld();
   const old = path.join(w.root, "old-cellar");
   fs.mkdirSync(old);
   const exe = path.join(old, "opencode");
-  fs.copyFileSync(spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim(), exe);
+  fs.copyFileSync(process.execPath, exe);
   fs.chmodSync(exe, 0o755);
   const srv = await makeServer(w.root, {
     plugins: PLUGINS_OK,
     env: { OPENCODE_CONFIG: w.env.OPENCODE_CONFIG },
     exe,
+    exeArgs: ["-e", "setTimeout(() => {}, 300000)"],
   });
   fs.rmSync(exe);
   w.writeService({ url: `http://127.0.0.1:${srv.port}`, pid: srv.pid });
