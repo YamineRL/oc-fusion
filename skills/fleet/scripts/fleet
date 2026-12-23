@@ -2,7 +2,8 @@
 # fleet: run commands for a git checkout on the computer with the most room.
 # No daemon. The same file runs on both sides: the client part starts here, and
 # the box part (functions box_*) goes to each box through `bash -s`.
-# Needs bash 4.4, git, rsync and flock on Linux. systemd gives the limits.
+# Needs bash 4.4, git, rsync and flock on Linux. systemd (systemd-run) gives the
+# limits. Without it a job runs with no limit, and fleet says so.
 set -uo pipefail
 
 KEYS="root places memory total_memory cpu nice min_free_memory min_free_disk setup env path tmp hold_slices hold_cpu protect keep_days"
@@ -16,6 +17,9 @@ kib() {
   [[ $n =~ ^[0-9]+$ ]] || { echo 0; return; }
   case $1 in *K) echo "$n" ;; *M) echo $((n << 10)) ;; *G) echo $((n << 20)) ;; *T) echo $((n << 30)) ;; *) echo $((n >> 10)) ;; esac
 }
+
+# Prints the tools from the arguments that are not installed.
+missing() { local t m=""; for t; do command -v "$t" >/dev/null || m+="$t "; done; printf %s "${m% }"; }
 
 # ---------------------------------------------------------------- box part ---
 
@@ -66,6 +70,8 @@ hold_now() {
 box_probe() {
   local d id st age now running=0 waiting=0 recent=0 list="" hold left p prot="" s
   now=$(date +%s)
+  s=$(missing flock git rsync)
+  [ -z "$s" ] || { printf 'M\t%s\n' "$s"; return; }
   for d in "$jobs"/*/; do
     [ -d "$d" ] || continue
     d=${d%/} id=${d%/}; id=${id##*/}
@@ -92,6 +98,9 @@ box_probe() {
 # The runner inherits the locks, so no lock can outlive it.
 box_begin() {
   local id=$1 repo=$2 checkout=$3 first=$4 fresh=$5 here=$6 sub=$7 n; shift 7
+  # shellcheck disable=SC2046
+  n=$(missing flock $([ -n "$here" ] || echo git rsync))
+  [ -z "$n" ] || die "this box needs: $n"
   if [ "$(disk_free)" -lt "$(kib "$B_min_free_disk")" ]; then say "less than $B_min_free_disk free disk at $root"; exit 10; fi
   box_init
   local job=$jobs/$id work=$here bare=
@@ -349,11 +358,19 @@ box_hold() {
 }
 
 box_release() {
-  local dry=$1 s f list=$2
+  local dry=$1 s f list=$2 end
   if [ -z "$list" ]; then for f in "$root"/hold/*.slice; do [ -e "$f" ] && list+="$(basename "$f") "; done; fi
   [ -n "$list" ] || { say "nothing is held"; return 0; }
   list=$(hold_slices "$list") || exit 75
   for s in $list; do
+    # After the end of a hold the timer has removed the limit. A limit that is
+    # there now is not from fleet, so only the record goes.
+    end=$(cut -d' ' -f2 "$root/hold/$s" 2>/dev/null)
+    if [ -n "$end" ] && [ "$end" -le "$(date +%s)" ]; then
+      say "the hold on $s has already ended"
+      [ "$dry" = 1 ] || rm -f "$root/hold/$s"
+      continue
+    fi
     [ "$dry" = 1 ] || [ -e "$root/hold/$s" ] || { say "fleet does not hold $s"; continue; }
     do_or_show systemctl --user set-property --runtime "$s" CPUQuota= || die "cannot release $s"
     [ "$dry" = 1 ] && continue
@@ -372,6 +389,23 @@ declare -A CFG=(
 )
 BOXES=(local)
 
+# A wrong value can turn a guard off without a message, so refuse it.
+check_value() { # PLACE KEY VALUE
+  local re
+  case $2 in
+    memory | total_memory) re='^([0-9]+[KMGT]?|[0-9]+%|infinity)$' ;;
+    min_free_memory | min_free_disk) re='^[0-9]+[KMGT]?$' ;;
+    places) re='^([1-9][0-9]*)?$' ;;
+    cpu | hold_cpu) re='^([1-9][0-9]*%)?$' ;;
+    nice) re='^-?[0-9]+$' ;;
+    keep_days) re='^[0-9]+$' ;;
+    enabled) re='^(yes|no)$' ;;
+    setup) [[ ! $3 =~ ^(auto|none)[[:space:]] ]] || die "$1: bad value for $2: '$3'"; return 0 ;;
+    *) return 0 ;;
+  esac
+  [[ $3 =~ $re ]] || die "$1: bad value for $2: '$3'"
+}
+
 load_config() {
   local file=${FLEET_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet/config} line n=0 sec="" k v
   [ -e "$file" ] || { [ -z "${FLEET_CONFIG:-}" ] || die "no config file $file"; return 0; }
@@ -386,6 +420,7 @@ load_config() {
       *=*)
         k=${line%%=*} v=${line#*=}; k=${k%"${k##*[![:space:]]}"} v=${v#"${v%%[![:space:]]*}"}
         [ -n "$k" ] && [ -n "${CFG[$k]+x}" ] || die "$file line $n: unknown key '$k'"
+        check_value "$file line $n" "$k" "$v"
         CFG[${sec:+$sec.}$k]=$v ;;
       *) die "$file line $n: not a key = value line" ;;
     esac
@@ -403,7 +438,9 @@ dest() { local d; d=$(cfg "$1" ssh); printf %s "${d:-$1}"; }
 
 # One small program per box: git, rsync and this script use the same options.
 ssh_program() {
-  local p=$tmp/ssh-$1 opts ctl=${XDG_RUNTIME_DIR:-$HOME/.cache}/fleet
+  # The sockets must not go into the default root (~/.cache/fleet).
+  local p=$tmp/ssh-$1 opts ctl=$HOME/.cache/fleet-ssh
+  [ -z "${XDG_RUNTIME_DIR:-}" ] || ctl=$XDG_RUNTIME_DIR/fleet
   if [ ! -x "$p" ]; then
     mkdir -p -m 700 "$ctl"
     read -ra opts <<<"$(cfg "$1" ssh_options)"
@@ -416,14 +453,15 @@ ssh_program() {
 }
 
 # on BOX box_function ARGS...: all text goes through stdin, so the login shell of
-# the box never reads our quotes. LIMIT is the time limit in seconds.
+# the box never reads our quotes. LIMIT is the time limit in seconds. EXEC=exec
+# makes a background call become its "timeout" process, so that cancel can end it.
 on() {
   local box=$1 k to=(bash -s); shift
   [ "$box" = local ] || to=("$(ssh_program "$box")" "$(dest "$box")" bash -s)
-  {
+  ${EXEC:-} timeout "${LIMIT:-60}" "${to[@]}" < <(
     for k in $KEYS; do printf 'B_%s=%q\n' "$k" "$(cfg "$box" "$k")"; done
     printf 'set -- __box'; printf ' %q' "$@"; echo; cat "$self"
-  } | timeout "${LIMIT:-60}" "${to[@]}"
+  )
 }
 
 probe_all() { local b; for b in "${BOXES[@]}"; do LIMIT=20 on "$b" box_probe >"$tmp/probe-$b" 2>/dev/null & done; wait; }
@@ -434,6 +472,7 @@ rank() {
   probe_all
   for b in "${BOXES[@]}"; do
     IFS=$'\t' read -r P cores load memf memt pc pi pm disk places run wait recent hold left prot <"$tmp/probe-$b"
+    [ "${P:-}" != M ] || { say "$b needs: $cores"; continue; }
     [ "${P:-}" = P ] || { say "$b does not answer"; continue; }
     [ "$disk" -ge "$(kib "$(cfg "$b" min_free_disk)")" ] || { say "$b has too little free disk"; continue; }
     full=0; [ "$first" = 1 ] || [ $((run + wait)) -lt "$places" ] || full=$((1 + wait))
@@ -458,6 +497,7 @@ cmd_status() {
   printf "$fmt" BOX CORES LOAD 'MEM FREE' CPU% IO% MEM% DISK RUNNING WAIT HOLD
   for b in "${BOXES[@]}"; do
     IFS=$'\t' read -r P cores load memf memt pc pi pm disk places run wait recent hold left prot <"$tmp/probe-$b"
+    [ "${P:-}" != M ] || { printf '%-12s needs: %s\n' "$b" "$cores"; P=; continue; }
     [ "${P:-}" = P ] || { printf '%-12s no answer\n' "$b"; P=; continue; }
     [ "$hold" = - ] || hold="$hold, $(age "$left") left"
     # shellcheck disable=SC2059
@@ -471,12 +511,13 @@ cmd_status() {
   [ -z "$rows" ] || printf '\n%s' "$rows"
 }
 
-# Fills $tmp/send and the array gone from the difference between HEAD and the folder.
+# Fills $tmp/send and the array gone from the difference between $sha and the
+# folder. Not HEAD: a commit can come during the copy.
 list_changes() {
   local f p part parts skip pats
   read -ra pats <<<"node_modules .venv .git $(cfg "$1" exclude)"
   gone=(); : >"$tmp/send"
-  while IFS= read -r -d '' f; do gone+=("$f"); done < <(git -C "$top" diff --name-only -z --no-renames --ignore-submodules --diff-filter=D HEAD)
+  while IFS= read -r -d '' f; do gone+=("$f"); done < <(git -C "$top" diff --name-only -z --no-renames --ignore-submodules --diff-filter=D "$sha")
   while IFS= read -r -d '' f; do
     case $f in */) continue ;; esac # another repository inside this one
     skip=
@@ -486,8 +527,18 @@ list_changes() {
       for p in "${pats[@]}"; do [[ $part == $p || $f == $p ]] && skip=1; done
     done
     if [ -n "$skip" ]; then say "not sent: $f"; else printf '%s\0' "$f" >>"$tmp/send"; fi
-  done < <(git -C "$top" diff --name-only -z --no-renames --ignore-submodules --diff-filter=d HEAD
+  done < <(git -C "$top" diff --name-only -z --no-renames --ignore-submodules --diff-filter=d "$sha"
     git -C "$top" ls-files -z --others --exclude-standard)
+}
+
+# Runs one step of the copy in the background: a signal then acts at once, and
+# cancel ends the step (timeout passes the signal to all its processes).
+copy() {
+  local rc
+  "$@" & copy_pid=$!
+  wait "$copy_pid"; rc=$?
+  copy_pid=
+  return $rc
 }
 
 send_files() { # BOX WORK BARE
@@ -496,20 +547,26 @@ send_files() { # BOX WORK BARE
     at="$(dest "$box"):"; rsh=(-e "$(ssh_program "$box")")
     export GIT_SSH GIT_SSH_VARIANT=ssh; GIT_SSH=$(ssh_program "$box"); unset GIT_SSH_COMMAND
   fi
-  timeout 600 git -C "$top" push -q --force --no-verify "$at$bare" "$sha:refs/fleet/$(basename "$work")" >&2 || return 1
+  copy timeout 600 git -C "$top" push -q --force --no-verify "$at$bare" "$sha:refs/fleet/$(basename "$work")" >&2 || return 1
   for try in 1 2; do # a file can go away between the list and the copy
     list_changes "$box" 2>"$tmp/skipped"
     [ $try = 1 ] && cat "$tmp/skipped" >&2
-    LIMIT=300 on "$box" box_prep "$id" "$sha" ${gone[@]+"${gone[@]}"} || return 1
+    LIMIT=300 EXEC=exec copy on "$box" box_prep "$id" "$sha" ${gone[@]+"${gone[@]}"} || return 1
     [ -s "$tmp/send" ] || return 0
-    timeout 600 rsync -a --from0 --files-from="$tmp/send" ${rsh[@]+"${rsh[@]}"} "$top/" "$at$work/" && return 0
+    # --force: a folder that is now a file or a symlink can still hold ignored
+    # files in the copy. rsync removes it, and only below the work folder.
+    # --ignore-times: a changed file can have the same size and second as the
+    # checkout on the box. The list holds changed files only.
+    copy timeout 600 rsync -a --force --ignore-times --from0 --files-from="$tmp/send" ${rsh[@]+"${rsh[@]}"} "$top/" "$at$work/" && return 0
   done
   return 1
 }
 
 cancel() { # CODE: Ctrl-C, a timeout or a closed pipe must not leave work on a box
+  # EXEC="": a signal during the copy still sees the EXEC=exec of that call.
   trap '' INT TERM HUP
-  if [ -n "${job_box:-}" ]; then say "stopping $id on $job_box"; LIMIT=40 on "$job_box" box_stop "$id"; fi
+  [ -z "${copy_pid:-}" ] || { kill "$copy_pid" 2>/dev/null; wait "$copy_pid" 2>/dev/null; }
+  if [ -n "${job_box:-}" ]; then say "stopping $id on $job_box"; LIMIT=40 EXEC="" on "$job_box" box_stop "$id"; fi
   exit "$1"
 }
 
@@ -563,6 +620,8 @@ cmd_run() {
     case $want in auto | local) want=local ;; *) die "--here works on this computer only" ;; esac
     name=$(basename "$here") repo="" checkout="" sub=""
   else
+    local need; need=$(missing git rsync)
+    [ -z "$need" ] || die "this computer needs: $need"
     top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git checkout. Use --here to run in this folder."
     sub=$(git rev-parse --show-prefix)
     sha=$(git rev-parse -q --verify HEAD) || die "this checkout has no commit yet"

@@ -1,24 +1,58 @@
 # Copy to ~/.config/fleet/config. Settings above the first [box] are for all
 # boxes. A box section changes them for that box. The values below are the
-# defaults, except where a comment says "example".
+# defaults. Put a comment on its own line, never after a value.
 
-# root = ~/.cache/fleet        only fleet may use this folder
-# places =                     jobs at the same time; empty: one for 4 cores
-# memory = 8G                  MemoryMax of one job
-# total_memory = 75%           MemoryMax of all agent jobs together
-# cpu =                        CPU limit of one job, example: 400%
+# Only fleet may use this folder.
+# root = ~/.cache/fleet
+
+# Jobs at the same time. Empty: one for 4 cores.
+# places =
+
+# MemoryMax of one job.
+# memory = 8G
+
+# MemoryMax of all agent jobs together.
+# total_memory = 75%
+
+# CPU limit of one job. Example: 400%
+# cpu =
+
+# Priority of agent jobs.
 # nice = 10
-# min_free_memory = 2G         a job waits below this
-# min_free_disk = 10G          a box takes no job below this
-# setup = auto                 auto (by lock file), none, or a shell command
-# env =                        example: CI=1 MAIL_API_KEY=
-# path =                       goes before PATH, example: ~/.local/bin
-# tmp =                        place for TMPDIR, example: /dev/shm (is memory of the job)
-# exclude = *.pem *.key        names or paths that never go to a box (.env* never goes)
-# hold_slices = fleet.slice    example: fleet.slice app.slice
-# hold_cpu =                   empty: half of the cores
-# protect =                    example: postgresql.service model-server.service
-# keep_days = 14               then fleet removes its old records and copies
+
+# A job waits below this.
+# min_free_memory = 2G
+
+# A box takes no job below this.
+# min_free_disk = 10G
+
+# auto (by lock file), none, or a shell command.
+# setup = auto
+
+# Variables for the job. Example: CI=1 MAIL_API_KEY=
+# env =
+
+# Goes before PATH. Example: ~/.local/bin
+# path =
+
+# Place for TMPDIR. Example: /dev/shm (that is memory of the job).
+# tmp =
+
+# Changed or new files with these names or paths never go to a box, and no .env*
+# file does. Committed .env and key files go with the commit.
+# exclude = *.pem *.key
+
+# What a hold limits. Example: fleet.slice app.slice
+# hold_slices = fleet.slice
+
+# CPU limit of a hold. Empty: half of the cores.
+# hold_cpu =
+
+# Services that fleet must not touch. Example: postgresql.service model-server.service
+# protect =
+
+# After this many days, fleet removes its old records and copies.
+# keep_days = 14
 
 # This computer. It is always a box. "enabled = no" takes it out.
 [local]

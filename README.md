@@ -535,8 +535,10 @@ Setup: put `bin/` on your PATH, then copy `skills/fleet/config.example` to
 computer only. Install the skill with `scripts/install-skills.sh fleet`. For
 Claude Code, set `OPENCODE_SKILLS_DIR=~/.claude/skills` for that command.
 
-A box needs Linux, bash 4.4, git, rsync, flock and ssh with a key. The memory
-and CPU limits need a systemd user manager. Run `loginctl enable-linger` on a
+The client needs Linux, bash 4.4 or later, git and rsync. macOS is not
+supported. A box needs Linux, bash 4.4 or later, git, rsync, flock and ssh with
+a key. This computer is a box too. The memory and CPU limits need a systemd user
+manager: without it a job runs with no limit, and fleet says so. Run `loginctl enable-linger` on a
 box where nobody stays logged in. fleet writes only below its `root` folder
 (`~/.cache/fleet`), and below `tmp` when you set it.
 

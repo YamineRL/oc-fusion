@@ -19,7 +19,8 @@ function world(t, { config = "", systemd = false } = {}) {
   for (const d of ["bin", "home", "hosts/one", "hosts/two", "app"]) fs.mkdirSync(at(d), { recursive: true });
   const exe = (name, body) => fs.writeFileSync(at("bin", name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   // Like the real one: joins the words and gives them to the login shell.
-  exe("ssh", `while [[ $1 == -* ]]; do case $1 in -o) shift 2 ;; *) shift ;; esac; done
+  // Like a shared connection, it leaves a file at the ControlPath.
+  exe("ssh", `while [[ $1 == -* ]]; do case $1 in -o) case $2 in ControlPath=*) s=\${2#*=}; : >"\${s//%C/socket}" ;; esac; shift 2 ;; *) shift ;; esac; done
 host=$1; shift
 [ -d "${at("hosts")}/$host" ] && [ ! -e "${at("hosts")}/$host.down" ] || exit 255
 echo $$ >>"${at("hosts")}/$host.pids"
@@ -231,4 +232,128 @@ test("refuses a root that holds other files, and commands on a protected service
   assert.equal(r.code, 75);
   assert.deepEqual(fs.readdirSync(w.at("home/mine")), ["keep"]);
   assert.match((await w.run("run", "--", "systemctl", "restart", "db")).err, /db\.service is protected/);
+});
+
+// The real tool behind a fake one of the same name.
+const real = (name) => execFileSync("bash", ["-c", 'command -v "$1"', "_", name], { encoding: "utf8" }).trim();
+
+// The result of a run, or null when it does not end in time (then it is stopped).
+async function within(r, seconds) {
+  let timer;
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, seconds * 1000, null)));
+  const result = await Promise.race([r.done, late]);
+  clearTimeout(timer);
+  if (!result) { r.p.kill("SIGTERM"); r.p.stdout.destroy(); r.p.stderr.destroy(); }
+  return result;
+}
+
+test("a commit made during the copy goes to the box too", linux, async (t) => {
+  const w = world(t, { config: TWO });
+  w.exe("git", `"${real("git")}" "$@" || exit
+if [[ " $* " == *" push "* && ! -e "${w.at("done")}" ]]; then
+  touch "${w.at("done")}"; echo two >"${w.at("app/a.txt")}"; "${real("git")}" -C "${w.at("app")}" commit -qam second
+fi`);
+  const r = await w.run("run", "--box", "box-a", "--", "cat", "a.txt");
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^two$/m);
+});
+
+test("release after the end of a hold keeps a limit that came later", linux, async (t) => {
+  const w = world(t, { systemd: true });
+  assert.equal((await w.run("hold", "--slice", "app.slice", "--for", "1s")).code, 0);
+  await new Promise((r) => setTimeout(r, 2100));
+  fs.writeFileSync(w.at("systemd.log"), "");
+  assert.equal((await w.run("release")).code, 0);
+  assert.doesNotMatch(fs.readFileSync(w.at("systemd.log"), "utf8"), /^systemctl .*CPUQuota=/m);
+  assert.match((await w.run("release")).err, /nothing is held/);
+});
+
+test("config: a bad value is refused by name; the example works with all lines on", linux, async (t) => {
+  const w = world(t);
+  for (const line of ["min_free_disk = 10G     a box takes no job below this", "memory = lots", "places = two",
+    "cpu = 400", "enabled = off", "setup = auto        auto (by lock file)"]) {
+    fs.writeFileSync(w.at("config"), `${line}\n`);
+    const r = await w.run("status");
+    assert.equal(r.code, 75, line);
+    assert.match(r.err, new RegExp(`line 1: bad value for ${line.split(" ")[0]}`));
+  }
+  const example = fs.readFileSync(path.resolve(import.meta.dirname, "../skills/fleet/config.example"), "utf8");
+  const on = example.replace(/^# (?=[a-z_]+ =)/gm, "");
+  assert.doesNotMatch(on, /^[a-z_]+ =.*\S {2}/m, "a description is part of a value");
+  fs.writeFileSync(w.at("config"), on);
+  const r = await w.run("status");
+  assert.equal(r.code, 0, r.err);
+});
+
+test("without XDG_RUNTIME_DIR the ssh sockets stay out of the root folder", linux, async (t) => {
+  const w = world(t, { config: "[box-a]\nssh = one\n" });
+  const bare = (...args) => w.start(args, { XDG_RUNTIME_DIR: undefined }).done;
+  assert.equal((await bare("run", "--box", "box-a", "--", "true")).code, 0);
+  const local = await bare("run", "--box", "local", "--", "true");
+  assert.equal(local.code, 0, local.err);
+});
+
+test("cancel during the copy ends the client and the copy at once", linux, async (t) => {
+  const w = world(t);
+  const pidFile = w.at("copy.pid");
+  const pid = () => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, "utf8"));
+  const gone = (p) => { try { process.kill(p, 0); return false; } catch { return true; } };
+  t.after(() => { try { if (pid()) process.kill(pid(), "SIGKILL"); } catch {} });
+  // The two slow steps: rsync, and the checkout on the box.
+  for (const [tool, when] of [["rsync", "*"], ["git", '*" checkout "*']]) {
+    w.exe(tool, `case " $* " in ${when}) echo $$ >"${pidFile}"; exec sleep 60 ;; esac; exec "${real(tool)}" "$@"`);
+    fs.writeFileSync(w.at("app/new.txt"), "new\n");
+    const r = w.start(["run", "--", "true"]);
+    const copy = await w.until(`${tool} copy`, pid);
+    r.p.kill("SIGTERM");
+    const result = await within(r, 15);
+    assert.ok(result, `the client waited for ${tool}`);
+    assert.equal(result.code, 143, `${tool}: ${result.err}`);
+    await w.until(`end of ${tool}`, () => gone(copy));
+    fs.rmSync(pidFile);
+    fs.rmSync(w.at("bin", tool));
+  }
+});
+
+test("a folder that became a symlink, and the reverse, reach a used copy", linux, async (t) => {
+  const w = world(t, { config: TWO });
+  const run = (...cmd) => w.run("run", "--box", "box-a", "--", ...cmd);
+  fs.mkdirSync(w.at("app/dir"));
+  fs.writeFileSync(w.at("app/dir/f"), "in dir\n");
+  fs.mkdirSync(w.at("outside"));
+  fs.writeFileSync(w.at("outside/f"), "keep\n");
+  fs.symlinkSync(w.at("outside"), w.at("app/link"));
+  w.git("add", "-A"); w.git("commit", "-qm", "dir and link");
+  // An ignored folder stays in the copy, so dir/ is not empty there.
+  assert.equal((await run("mkdir", "dir/cache")).code, 0);
+  fs.renameSync(w.at("app/dir"), w.at("moved"));
+  fs.symlinkSync("../moved-to", w.at("app/dir"));
+  fs.rmSync(w.at("app/link"));
+  fs.mkdirSync(w.at("app/link"));
+  fs.writeFileSync(w.at("app/link/f"), "new\n");
+  const r = await run("bash", "-c", "readlink dir; cat link/f; [ ! -L link ]");
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^\.\.\/moved-to\nnew$/m);
+  assert.equal(fs.readFileSync(w.at("outside/f"), "utf8"), "keep\n");
+});
+
+test("a missing tool gives a message and code 75", linux, async (t) => {
+  const w = world(t);
+  for (const [tool, args] of [["flock", ["run", "--here", "--", "true"]], ["flock", ["run", "--", "true"]],
+    ["rsync", ["run", "--", "true"]], ["git", ["run", "--", "true"]]]) {
+    // A PATH with all programs except this one.
+    const only = w.at(`without-${tool}`);
+    if (!fs.existsSync(only)) {
+      fs.mkdirSync(only);
+      for (const dir of process.env.PATH.split(":").filter((d) => fs.existsSync(d)))
+        for (const name of fs.readdirSync(dir)) {
+          if (name === tool || fs.existsSync(path.join(only, name))) continue;
+          try { fs.symlinkSync(path.join(dir, name), path.join(only, name)); } catch {} // two links to nothing
+        }
+    }
+    const r = await within(w.start(args, { PATH: `${w.at("bin")}:${only}` }), 15);
+    assert.ok(r, `${args.join(" ")} without ${tool} did not end`);
+    assert.equal(r.code, 75, r.err);
+    assert.match(r.err, new RegExp(`needs: .*${tool}`));
+  }
 });

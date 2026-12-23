@@ -92,6 +92,8 @@ keeps it alive while it fills the swap. That can freeze the computer.
 - A job gets the commit plus changed and new files. Files that git ignores do
   not go. `.env*` files never go, but a `.env` file in a commit goes with the
   commit.
+- Files that git ignores in the copy stay there between runs, also with
+  `--first`.
 - Files that the command writes stay on the box. Print what you need. Use
   `--here` to run in your own folder on this computer, for example to build
   files that you keep.
