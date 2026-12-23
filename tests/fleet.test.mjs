@@ -25,7 +25,9 @@ host=$1; shift
 [ -d "${at("hosts")}/$host" ] && [ ! -e "${at("hosts")}/$host.down" ] || exit 255
 echo $$ >>"${at("hosts")}/$host.pids"
 cd "${at("hosts")}/$host"; export HOME=$PWD
-exec sh -c "$*"`);
+# The inner exec: this process id stays the whole connection, so that a kill
+# closes its output. dash (sh on Ubuntu) would else leave the command running.
+exec sh -c "exec $*"`);
   exe("systemctl", systemd
     ? `echo "systemctl $*" >>"${at("systemd.log")}"; case "$*" in *"is-active --quiet fleet-hold-"*) [ -n "$FAKE_TIMER" ]; exit ;; esac; case "$*" in *CPUQuotaPerSecUSec*) echo \${FAKE_QUOTA:-infinity} ;; esac; exit 0`
     : "exit 1");
