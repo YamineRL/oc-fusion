@@ -357,19 +357,32 @@ box_hold() {
   done
 }
 
+# "1min 1.500000s" (CPU time for each second, as systemctl shows it) to percent.
+quota_pct() {
+  awk 'BEGIN { f["d"] = 8640000; f["h"] = 360000; f["min"] = 6000; f["s"] = 100; f["ms"] = 0.1 }
+    { for (i = 1; i <= NF; i++) { u = $i; sub(/^[0-9.]+/, "", u); p += $i * f[u] } }
+    END { printf "%d%%", p + 0.5 }' <<<"$1"
+}
+
 box_release() {
-  local dry=$1 s f list=$2 end
+  local dry=$1 s f list=$2 end quota now
   if [ -z "$list" ]; then for f in "$root"/hold/*.slice; do [ -e "$f" ] && list+="$(basename "$f") "; done; fi
   [ -n "$list" ] || { say "nothing is held"; return 0; }
   list=$(hold_slices "$list") || exit 75
   for s in $list; do
-    # After the end of a hold the timer has removed the limit. A limit that is
-    # there now is not from fleet, so only the record goes.
-    end=$(cut -d' ' -f2 "$root/hold/$s" 2>/dev/null)
-    if [ -n "$end" ] && [ "$end" -le "$(date +%s)" ]; then
-      say "the hold on $s has already ended"
-      [ "$dry" = 1 ] || rm -f "$root/hold/$s"
-      continue
+    # After the end of a hold the timer removes the limit. If the timer is still
+    # there, or the limit is the recorded one (the timer failed), it is ours. Any
+    # other limit is not from fleet: then only the record goes.
+    quota= end=
+    [ ! -e "$root/hold/$s" ] || read -r quota end <"$root/hold/$s"
+    if [ -n "$end" ] && [ "$end" -le "$(date +%s)" ] &&
+      ! systemctl --user is-active --quiet "fleet-hold-${s%.slice}.timer"; then
+      now=$(systemctl --user show -p CPUQuotaPerSecUSec --value "$s") || die "cannot read the limit of $s"
+      if [ "$(quota_pct "$now")" != "$quota" ]; then
+        say "the hold on $s has already ended"
+        [ "$dry" = 1 ] || rm -f "$root/hold/$s"
+        continue
+      fi
     fi
     [ "$dry" = 1 ] || [ -e "$root/hold/$s" ] || { say "fleet does not hold $s"; continue; }
     do_or_show systemctl --user set-property --runtime "$s" CPUQuota= || die "cannot release $s"

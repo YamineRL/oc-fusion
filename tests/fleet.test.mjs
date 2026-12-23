@@ -27,7 +27,7 @@ echo $$ >>"${at("hosts")}/$host.pids"
 cd "${at("hosts")}/$host"; export HOME=$PWD
 exec sh -c "$*"`);
   exe("systemctl", systemd
-    ? `echo "systemctl $*" >>"${at("systemd.log")}"; case "$*" in *CPUQuotaPerSecUSec*) echo \${FAKE_QUOTA:-infinity} ;; esac; exit 0`
+    ? `echo "systemctl $*" >>"${at("systemd.log")}"; case "$*" in *"is-active --quiet fleet-hold-"*) [ -n "$FAKE_TIMER" ]; exit ;; esac; case "$*" in *CPUQuotaPerSecUSec*) echo \${FAKE_QUOTA:-infinity} ;; esac; exit 0`
     : "exit 1");
   exe("systemd-run", `echo "systemd-run $*" >>"${at("systemd.log")}"
 [[ " $* " == *" --scope "* ]] || exit 0
@@ -260,12 +260,25 @@ fi`);
 
 test("release after the end of a hold keeps a limit that came later", linux, async (t) => {
   const w = world(t, { systemd: true });
-  assert.equal((await w.run("hold", "--slice", "app.slice", "--for", "1s")).code, 0);
+  assert.equal((await w.run("hold", "--slice", "mine.slice", "--cpu", "150%", "--for", "1s")).code, 0);
   await new Promise((r) => setTimeout(r, 2100));
   fs.writeFileSync(w.at("systemd.log"), "");
-  assert.equal((await w.run("release")).code, 0);
-  assert.doesNotMatch(fs.readFileSync(w.at("systemd.log"), "utf8"), /^systemctl .*CPUQuota=/m);
+  assert.equal((await w.start(["release"], { FAKE_QUOTA: "2s" }).done).code, 0);
+  assert.doesNotMatch(fs.readFileSync(w.at("systemd.log"), "utf8"), /^systemctl .*set-property/m);
   assert.match((await w.run("release")).err, /nothing is held/);
+});
+
+test("release after a failed or late end timer removes the limit of the hold", linux, async (t) => {
+  const w = world(t, { systemd: true });
+  // As systemctl shows 150% and 6150%; then a timer that did not fire yet.
+  for (const [cpu, env] of [["150%", { FAKE_QUOTA: "1.500000s" }], ["6150%", { FAKE_QUOTA: "1min 1.500000s" }],
+    ["150%", { FAKE_TIMER: "active" }]]) {
+    assert.equal((await w.run("hold", "--slice", "mine.slice", "--cpu", cpu, "--for", "1s")).code, 0);
+    await new Promise((r) => setTimeout(r, 2100));
+    fs.writeFileSync(w.at("systemd.log"), "");
+    assert.equal((await w.start(["release"], env).done).code, 0);
+    assert.match(fs.readFileSync(w.at("systemd.log"), "utf8"), /^systemctl --user set-property --runtime mine\.slice CPUQuota=$/m, cpu);
+  }
 });
 
 test("config: a bad value is refused by name; the example works with all lines on", linux, async (t) => {
