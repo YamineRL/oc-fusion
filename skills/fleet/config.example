@@ -1,0 +1,32 @@
+# Copy to ~/.config/fleet/config. Settings above the first [box] are for all
+# boxes. A box section changes them for that box. The values below are the
+# defaults, except where a comment says "example".
+
+# root = ~/.cache/fleet        only fleet may use this folder
+# places =                     jobs at the same time; empty: one for 4 cores
+# memory = 8G                  MemoryMax of one job
+# total_memory = 75%           MemoryMax of all agent jobs together
+# cpu =                        CPU limit of one job, example: 400%
+# nice = 10
+# min_free_memory = 2G         a job waits below this
+# min_free_disk = 10G          a box takes no job below this
+# setup = auto                 auto (by lock file), none, or a shell command
+# env =                        example: CI=1 MAIL_API_KEY=
+# path =                       goes before PATH, example: ~/.local/bin
+# tmp =                        place for TMPDIR, example: /dev/shm (is memory of the job)
+# exclude = *.pem *.key        names or paths that never go to a box (.env* never goes)
+# hold_slices = fleet.slice    example: fleet.slice app.slice
+# hold_cpu =                   empty: half of the cores
+# protect =                    example: postgresql.service model-server.service
+# keep_days = 14               then fleet removes its old records and copies
+
+# This computer. It is always a box. "enabled = no" takes it out.
+[local]
+places = 2
+
+[box-a]
+# An ssh destination. Put keys, ports and jumps in ~/.ssh/config.
+ssh = builder
+# ssh_options = -o ConnectTimeout=3
+places = 4
+memory = 10G

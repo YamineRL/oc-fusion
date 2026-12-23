@@ -113,6 +113,19 @@ what the delegated tokens *would* have cost at lead rates, the ceiling of
 what delegation saved, not a claim. If the lead's share of total tokens is
 climbing over sessions, it's under-delegating; say so to it.
 
+## Tests and builds on more than one computer
+
+```
+fleet status                 # load, memory, disk wait and jobs of all boxes
+fleet run -- npm test        # this checkout, on the box with the most room
+fleet run --first -- <cmd>   # a release check: does not wait for a place
+fleet stop <job>
+```
+
+Files that the command writes stay on the box. `fleet run --here` runs in your
+own folder, with the same limits. Setup is in README.md, the rules for agents
+are in `skills/fleet/SKILL.md`.
+
 ## Things that bite
 
 - **Concurrent local calls do not overlap.** One llama-server or Strata

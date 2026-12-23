@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# fleet: run commands for a git checkout on the computer with the most room.
+# No daemon. The same file runs on both sides: the client part starts here, and
+# the box part (functions box_*) goes to each box through `bash -s`.
+# Needs bash 4.4, git, rsync and flock on Linux. systemd gives the limits.
+set -uo pipefail
+
+KEYS="root places memory total_memory cpu nice min_free_memory min_free_disk setup env path tmp hold_slices hold_cpu protect keep_days"
+
+say() { printf 'fleet: %s\n' "$*" >&2; }
+die() { say "$@"; exit 75; }
+
+# Size (8G, 512M, 100K) to KiB.
+kib() {
+  local n=${1%[KMGT]}
+  [[ $n =~ ^[0-9]+$ ]] || { echo 0; return; }
+  case $1 in *K) echo "$n" ;; *M) echo $((n << 10)) ;; *G) echo $((n << 20)) ;; *T) echo $((n << 30)) ;; *) echo $((n >> 10)) ;; esac
+}
+
+# ---------------------------------------------------------------- box part ---
+
+box_root() {
+  root=${B_root/#\~/$HOME}
+  [[ $root =~ ^/[A-Za-z0-9._/-]+$ && $root != *..* && ${root%/} != "${HOME%/}" ]] || die "root is not a safe path: $root"
+  jobs=$root/jobs locks=$root/locks
+  B_places=${B_places:-$(($(nproc) / 4))}
+  [[ $B_places =~ ^[1-9][0-9]*$ ]] || B_places=1
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+}
+
+box_init() {
+  if [ -d "$root" ] && [ ! -e "$root/.fleet-root" ] && [ -n "$(ls -A "$root")" ]; then
+    die "$root has files that fleet did not make. Set another root."
+  fi
+  mkdir -p "$root" && chmod 700 "$root" && touch "$root/.fleet-root" &&
+    mkdir -p "$jobs" "$locks" "$root/work" "$root/repo" "$root/deps" "$root/tmp" "$root/hold" ||
+    die "cannot write to $root"
+}
+
+# Deletes a folder only when it is below the fleet folder.
+own_rm() {
+  [ -e "$root/.fleet-root" ] || return 1
+  case $1 in *..*) return 1 ;; "$root"/*/?*) rm -rf --one-file-system -- "$1" 2>/dev/null ;; *) return 1 ;; esac
+}
+
+put() { printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"; }
+has_systemd() { systemctl --user show-environment >/dev/null 2>&1 && command -v systemd-run >/dev/null; }
+mem_free() { awk '/^MemAvailable/ {print $2}' /proc/meminfo; }
+disk_free() { local d=$root; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; df --output=avail -k "$d" | tail -1 | tr -dc 0-9; }
+# A runner holds the lock on its "alive" file until it ends, so a used-again
+# process id cannot look like one of our jobs.
+alive() { [ -e "$jobs/$1/alive" ] && ! flock -n "$jobs/$1/alive" true; }
+psi() { [ -r "/proc/pressure/$1" ] || { echo -; return; }; awk -v k="avg10=" '/^some/ {sub(k, "", $2); print int($2 + 0.5); f = 1} END {if (!f) print "-"}' "/proc/pressure/$1"; }
+
+# Prints "<quota> <seconds left>" of an active hold.
+hold_now() {
+  local f q u now; now=$(date +%s)
+  for f in "$root"/hold/*; do
+    [ -f "$f" ] || continue
+    read -r q u <"$f"
+    [ "$u" -gt "$now" ] && { echo "$q $((u - now))"; return 0; }
+  done
+  return 1
+}
+
+box_probe() {
+  local d id st age now running=0 waiting=0 recent=0 list="" hold left p prot="" s
+  now=$(date +%s)
+  for d in "$jobs"/*/; do
+    [ -d "$d" ] || continue
+    d=${d%/} id=${d%/}; id=${id##*/}
+    [ ! -e "$d/exit" ] && alive "$id" || continue
+    st=$(cat "$d/state" 2>/dev/null || echo sync); age=$((now - $(stat -c %Y "$d/cmd" 2>/dev/null || echo "$now")))
+    case $st in running) running=$((running + 1)) ;; *) waiting=$((waiting + 1)) ;; esac
+    [ "$age" -lt 60 ] && recent=$((recent + 1))
+    list+="J"$'\t'"$id"$'\t'"$st"$'\t'"$age"$'\t'"$(head -c 200 "$d/cmd" | tr '\n\t' '  ')"$'\n'
+  done
+  read -r hold left <<<"$(hold_now || echo - -)"
+  for p in $B_protect; do
+    s=$(systemctl --user is-active "$p" 2>/dev/null)
+    [ "$s" = active ] || s=$(systemctl is-active "$p" 2>/dev/null)
+    prot+="$p=${s:-unknown} "
+  done
+  printf 'P'; printf '\t%s' "$(nproc)" "$(awk '{print int($1 * 100)}' /proc/loadavg)" "$(mem_free)" \
+    "$(awk '/^MemTotal/ {print $2}' /proc/meminfo)" "$(psi cpu)" "$(psi io)" "$(psi memory)" "$(disk_free)" \
+    "$B_places" "$running" "$waiting" "$recent" "$hold" "$left" "${prot:--}"
+  printf '\n%s' "$list"
+}
+
+# box_begin ID REPO CHECKOUT FIRST FRESH HERE SUBDIR CMD...
+# Reserves a work folder, starts the detached runner, prints the folders.
+# The runner inherits the locks, so no lock can outlive it.
+box_begin() {
+  local id=$1 repo=$2 checkout=$3 first=$4 fresh=$5 here=$6 sub=$7 n; shift 7
+  if [ "$(disk_free)" -lt "$(kib "$B_min_free_disk")" ]; then say "less than $B_min_free_disk free disk at $root"; exit 10; fi
+  box_init
+  local job=$jobs/$id work=$here bare=
+  mkdir "$job" || die "job $id is already there"
+  exec 5>"$job/alive"; flock 5
+  if [ -z "$here" ]; then
+    exec 9>"$locks/folders"; flock -w 60 9 || die "the folder lock is busy"
+    # Two runs from one checkout get two folders. A free folder is used again,
+    # because its packages and caches are warm.
+    for ((n = 1; ; n++)); do
+      exec 7>"$locks/work-$repo.$checkout.$n"; flock -n 7 && break
+    done
+    work=$root/work/$repo.$checkout.$n bare=$root/repo/$repo.git
+    mkdir -p "$work" && touch "$work"
+    if [ ! -d "$bare" ]; then
+      git init -q --bare "$bare" && git -C "$bare" config gc.auto 0 && git -C "$bare" config receive.autogc false &&
+        git -C "$bare" config receive.shallowUpdate true || die "cannot make $bare"
+    fi
+    if [ ! -d "$work/.git" ]; then
+      git init -q "$work" && echo "$bare/objects" >"$work/.git/objects/info/alternates" || die "cannot make $work"
+    fi
+    exec 9>&-
+  fi
+  printf '%q ' "$@" >"$job/cmd"
+  put "$job/state" sync; put "$job/work" "$work"
+  local cmd=("$@") v
+  {
+    declare -f
+    echo 'set -uo pipefail'
+    for v in $KEYS; do v=B_$v; printf '%s=%q\n' "$v" "${!v}"; done
+    printf '%s=%q\n' id "$id" job "$job" work "$work" sub "$sub" first "$first" fresh "$fresh" here "$here"
+    declare -p cmd
+    echo 'box_root; case ${1:-} in inner) box_inner ;; *) box_runner ;; esac; exit'
+  } >"$job/runner.sh"
+  setsid bash "$job/runner.sh" </dev/null >>"$job/log" 2>&1 &
+  printf 'work=%s\nbare=%s\n' "$work" "$bare"
+}
+
+# box_prep ID SHA DELETED...: the work folder becomes SHA, without old files.
+# Ignored files stay: they are the warm caches.
+box_prep() {
+  local id=$1 sha=$2 work name f; shift 2
+  alive "$id" || die "job $id ended before its files came"
+  work=$(cat "$jobs/$id/work"); name=$(basename "$work")
+  case $work in "$root"/work/?*) ;; *) die "wrong work folder" ;; esac
+  cd "$work" || die "no work folder"
+  g() { git -c core.hooksPath=/dev/null -c advice.detachedHead=false "$@"; }
+  rm -f .git/index.lock
+  g fetch -q --update-shallow "$root/repo/${name%%.*}.git" "refs/fleet/$name" && g checkout -q -f --detach "$sha" &&
+    g clean -q -ffd -e node_modules -e .venv -e target || die "cannot check out $sha"
+  for f in "$@"; do case /$f/ in */../*) ;; *) rm -f -- "./$f" ;; esac; done
+}
+
+box_go() { alive "$1" || die "job $1 ended before it could start"; touch "$jobs/$1/go"; }
+
+runner_end() {
+  trap '' TERM INT HUP
+  [ -n "${unit:-}" ] && systemctl --user stop "$unit" >/dev/null 2>&1
+  # Processes that the command left behind. The runner leads its own group.
+  [ "$(awk '{print $5}' /proc/$$/stat)" = $$ ] && kill -TERM 0 2>/dev/null
+  # The two folders below are ours: under root, or made here with mktemp.
+  case ${jobtmp:-} in "$root"/tmp/?*) own_rm "$jobtmp" ;; */fleet.??????) rm -rf --one-file-system -- "$jobtmp" ;; esac
+  put "$job/state" "$2"
+  put "$job/exit" "$1"
+  box_prune
+  exit "$1"
+}
+
+mem_ok() { [ "$(mem_free)" -ge "$(kib "$B_min_free_memory")" ]; }
+
+box_runner() {
+  local n child code prio=$B_nice slice=fleet.slice launch=() unit= jobtmp=
+  echo $$ >"$job/pid"
+  trap 'runner_end 143 stopped' TERM INT HUP
+  for ((n = 0; ; n++)); do
+    [ -e "$job/go" ] && break
+    [ $n -ge 1800 ] && { say "the files did not come in 15 minutes"; runner_end 75 failed; }
+    sleep 0.5
+  done
+  put "$job/state" waiting
+  if [ "$first" = 1 ]; then
+    # A release check takes no place, but never runs beside a held CI run.
+    prio=0 slice=fleetfirst.slice
+    while hold_now >/dev/null || ! mem_ok; do sleep 2; done
+  else
+    exec 6>"$locks/queue"; flock 6 & wait $! # in the background, so that a stop works at once
+    while :; do
+      if mem_ok; then
+        for ((n = 1; n <= B_places; n++)); do exec 8>"$locks/place-$n"; flock -n 8 && break 2; done
+        exec 8>&-
+      fi
+      sleep 1
+    done
+    exec 6>&-
+  fi
+  if [ -n "$B_tmp" ]; then jobtmp=$(mktemp -d "${B_tmp/#\~/$HOME}/fleet.XXXXXX"); else jobtmp=$(mktemp -d "$root/tmp/XXXXXX"); fi
+  [ -n "$jobtmp" ] || runner_end 75 failed
+  export TMPDIR=$jobtmp
+  if has_systemd; then
+    unit=fleet-$id.scope
+    systemctl --user set-property --runtime fleet.slice "MemoryMax=$B_total_memory" 2>/dev/null
+    systemctl --user set-property --runtime fleetfirst.slice CPUWeight=1000 2>/dev/null
+    launch=(systemd-run --user --scope -q --collect "--unit=$unit" "--slice=$slice" -p "MemoryMax=$B_memory" -p MemorySwapMax=1G -p TimeoutStopSec=10)
+    [ -n "$B_cpu" ] && [ "$first" != 1 ] && launch+=(-p "CPUQuota=$B_cpu")
+  else
+    say "no systemd user manager on this box: the job has no memory limit"
+  fi
+  put "$job/state" running
+  "${launch[@]}" nice -n "$prio" bash "$job/runner.sh" inner </dev/null 5>&- 7>&- 8>&- &
+  child=$!
+  wait $child; code=$?
+  [ $code = 137 ] && say "the job was killed (signal 9). Its memory limit is $B_memory."
+  runner_end $code done
+}
+
+box_inner() {
+  local v
+  echo 500 >/proc/self/oom_score_adj 2>/dev/null # when memory ends, jobs go before services
+  # shellcheck disable=SC2163
+  for v in $B_env; do export "$v"; done
+  [ -n "$B_path" ] && export PATH="${B_path//\~/$HOME}:$PATH"
+  export FLEET_JOB=$id
+  cd "$work" || exit 75
+  [ -n "$here" ] || box_setup || { say "the package setup failed"; exit 75; }
+  cd "$work/$sub" || exit 75
+  exec "${cmd[@]}"
+}
+
+setup_step() { "$@" >>"$job/setup.log" 2>&1 || { tail -30 "$job/setup.log"; return 1; }; }
+
+# Installs packages when a lock file changed. npm gets a copy by lock hash,
+# because each new worktree would install again. pnpm, uv and cargo have one.
+box_setup() {
+  local tools="" key stamp=.git/fleet-setup dep
+  [ "$B_setup" = none ] && return 0
+  if [ "$B_setup" != auto ]; then tools=custom
+  else
+    if [ -f pnpm-lock.yaml ]; then tools+=" pnpm"; elif [ -f package-lock.json ]; then tools+=" npm"; fi
+    [ -f uv.lock ] && tools+=" uv"
+    [ -f Cargo.lock ] && tools+=" cargo"
+  fi
+  [ -z "$tools" ] && return 0
+  key=$({
+    echo "$B_setup $tools"; node --version 2>/dev/null
+    cat package.json package-lock.json pnpm-lock.yaml pyproject.toml uv.lock Cargo.lock .npmrc 2>/dev/null
+    [ -d patches ] && find patches -type f -print0 | sort -z | xargs -0r cat
+  } | sha256sum | cut -c1-20)
+  if [ "$fresh" != 1 ] && [ "$(cat $stamp 2>/dev/null)" = "$key" ]; then
+    case $tools in *npm*) [ -d node_modules ] && return 0 ;; *) return 0 ;; esac
+  fi
+  rm -f $stamp
+  for dep in $tools; do
+    case $dep in
+      custom) setup_step bash -c "$B_setup" || return 1 ;;
+      pnpm) setup_step pnpm install --frozen-lockfile || return 1 ;;
+      uv) setup_step uv sync --frozen || return 1 ;;
+      cargo) setup_step cargo fetch --locked || return 1 ;;
+      npm)
+        local store=$root/deps/npm-$key
+        rm -rf --one-file-system ./node_modules
+        if [ "$fresh" != 1 ] && [ -d "$store" ]; then
+          touch "$store"; setup_step cp -a --reflink=auto "$store" node_modules || return 1
+        else
+          setup_step npm ci --prefer-offline --no-audit --no-fund || return 1
+          # Workspaces can have more node_modules folders: one copy is not enough then.
+          if [ -d node_modules ] && [ -z "$(find . -path ./node_modules -prune -o -name node_modules -print -prune | head -1)" ]; then
+            { cp -a --reflink=auto node_modules "$store.$id" && mv -T "$store.$id" "$store"; } 2>/dev/null || own_rm "$store.$id"
+          fi
+        fi ;;
+    esac
+  done
+  echo "$key" >$stamp
+}
+
+# Removes records, folders and copies that nobody used for keep_days.
+box_prune() {
+  local d n old=(-maxdepth 0 -mtime "+$B_keep_days")
+  exec 9>"$locks/folders"; flock -n 9 || return 0
+  for d in "$jobs"/*/; do d=${d%/}
+    [ -n "$(find "$d" "${old[@]}" 2>/dev/null)" ] && ! alive "$(basename "$d")" && own_rm "$d"
+  done
+  for d in "$root"/work/*/; do d=${d%/}
+    [ -n "$(find "$d" "${old[@]}" 2>/dev/null)" ] && flock -n "$locks/work-$(basename "$d")" true && own_rm "$d"
+  done
+  for d in "$root"/deps/*/; do d=${d%/}; [ -n "$(find "$d" "${old[@]}" 2>/dev/null)" ] && own_rm "$d"; done
+  for d in "$root"/repo/*.git; do n=$(basename "$d" .git)
+    compgen -G "$root/work/$n.*" >/dev/null || own_rm "$d"
+  done
+  exec 9>&-
+}
+
+box_has() { [ -d "$jobs/$1" ]; }
+box_code() { cat "$jobs/$1/exit" 2>/dev/null; }
+
+# box_follow ID OFFSET WAIT: the log from OFFSET. Returns 0 only at the end of the job.
+box_follow() {
+  local log=$jobs/$1/log seen=$2 size ended
+  while :; do
+    ended=; [ -e "$jobs/$1/exit" ] && ended=0
+    [ -z "$ended" ] && ! alive "$1" && [ ! -e "$jobs/$1/exit" ] && ended=3
+    size=$(stat -c %s "$log" 2>/dev/null || echo 0)
+    if [ "$size" -gt "$seen" ]; then tail -c "+$((seen + 1))" "$log" | head -c $((size - seen)) || exit 1; seen=$size; fi
+    [ -n "$ended" ] && exit "$ended"
+    [ "$3" = 1 ] || exit 0
+    sleep 0.5
+  done
+}
+
+box_stop() {
+  local pid i
+  box_has "$1" || die "no job $1"
+  alive "$1" || { say "job $1 has already ended"; return 0; }
+  for ((i = 0; i < 20; i++)); do pid=$(cat "$jobs/$1/pid" 2>/dev/null) && [ -n "$pid" ] && break; sleep 0.1; done
+  [[ $pid =~ ^[0-9]+$ ]] || die "job $1 has no process id yet. Try again."
+  kill -TERM "$pid" # the runner stops the scope and its group
+  for ((i = 0; i < 150; i++)); do alive "$1" || break; sleep 0.1; done
+  if alive "$1"; then
+    systemctl --user kill -s KILL "fleet-$1.scope" 2>/dev/null
+    kill -KILL -- "-$pid" 2>/dev/null
+  fi
+  [ -e "$jobs/$1/exit" ] || { put "$jobs/$1/state" stopped; put "$jobs/$1/exit" 143; }
+}
+
+do_or_show() { if [ "$dry" = 1 ]; then printf '%q ' "$@"; echo; else "$@"; fi; }
+
+hold_slices() {
+  local s p
+  for s in ${1:-$B_hold_slices}; do
+    [[ $s =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*\.slice$ ]] || die "not a slice name: $s"
+    for p in $B_protect; do [ "$s" != "$p" ] || die "$s is protected"; done
+    echo "$s"
+  done
+}
+
+# box_hold DRY SECONDS QUOTA SLICE: the end timer starts before the limit, so a
+# limit without an end is not possible.
+box_hold() {
+  local dry=$1 secs=$2 quota=${3:-$B_hold_cpu} s list t until
+  quota=${quota:-$(($(nproc) * 50))%}
+  [[ $quota =~ ^[1-9][0-9]*%$ ]] || die "the CPU limit must look like 300%"
+  list=$(hold_slices "$4") || exit 75
+  if [ "$dry" != 1 ]; then has_systemd || die "hold needs a systemd user manager"; box_init; fi
+  for s in $list; do
+    t=fleet-hold-${s%.slice}
+    until=$(cut -d' ' -f2 "$root/hold/$s" 2>/dev/null)
+    if [ "$dry" != 1 ] && [ "${until:-0}" -le "$(date +%s)" ]; then
+      case $(systemctl --user show -p CPUQuotaPerSecUSec --value "$s") in infinity | "") ;; *) die "$s already has a CPU limit that fleet did not set" ;; esac
+    fi
+    [ "$dry" = 1 ] || systemctl --user stop "$t.timer" 2>/dev/null
+    do_or_show systemd-run --user -q --collect "--unit=$t" "--on-active=${secs}s" --timer-property=AccuracySec=1s \
+      systemctl --user set-property --runtime "$s" CPUQuota= || { box_release 0 "$s"; die "cannot start the end timer for $s"; }
+    [ "$dry" = 1 ] || put "$root/hold/$s" "$quota $(($(date +%s) + secs))"
+    do_or_show systemctl --user set-property --runtime "$s" "CPUQuota=$quota" || { box_release 0 "$s"; die "cannot limit $s"; }
+  done
+}
+
+box_release() {
+  local dry=$1 s f list=$2
+  if [ -z "$list" ]; then for f in "$root"/hold/*.slice; do [ -e "$f" ] && list+="$(basename "$f") "; done; fi
+  [ -n "$list" ] || { say "nothing is held"; return 0; }
+  list=$(hold_slices "$list") || exit 75
+  for s in $list; do
+    [ "$dry" = 1 ] || [ -e "$root/hold/$s" ] || { say "fleet does not hold $s"; continue; }
+    do_or_show systemctl --user set-property --runtime "$s" CPUQuota= || die "cannot release $s"
+    [ "$dry" = 1 ] && continue
+    systemctl --user stop "fleet-hold-${s%.slice}.timer" 2>/dev/null
+    rm -f "$root/hold/$s"
+  done
+}
+
+# ------------------------------------------------------------- client part ---
+
+declare -A CFG=(
+  [root]='~/.cache/fleet' [places]='' [memory]=8G [total_memory]=75% [cpu]='' [nice]=10
+  [min_free_memory]=2G [min_free_disk]=10G [setup]=auto [env]='' [path]='' [tmp]=''
+  [hold_slices]=fleet.slice [hold_cpu]='' [protect]='' [keep_days]=14
+  [exclude]='*.pem *.key' [ssh]='' [ssh_options]='' [enabled]=yes
+)
+BOXES=(local)
+
+load_config() {
+  local file=${FLEET_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet/config} line n=0 sec="" k v
+  [ -e "$file" ] || { [ -z "${FLEET_CONFIG:-}" ] || die "no config file $file"; return 0; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1)); line=${line#"${line%%[![:space:]]*}"}; line=${line%"${line##*[![:space:]]}"}
+    case $line in
+      '' | '#'*) ;;
+      '['*']')
+        sec=${line:1:-1}
+        [[ $sec =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ && $sec != auto && $sec != all ]] || die "$file line $n: bad box name"
+        [ "$sec" = local ] || BOXES+=("$sec") ;;
+      *=*)
+        k=${line%%=*} v=${line#*=}; k=${k%"${k##*[![:space:]]}"} v=${v#"${v%%[![:space:]]*}"}
+        [ -n "$k" ] && [ -n "${CFG[$k]+x}" ] || die "$file line $n: unknown key '$k'"
+        CFG[${sec:+$sec.}$k]=$v ;;
+      *) die "$file line $n: not a key = value line" ;;
+    esac
+  done <"$file"
+  local b keep=()
+  for b in "${BOXES[@]}"; do [ "$(cfg "$b" enabled)" = no ] || keep+=("$b"); done
+  [ ${#keep[@]} -gt 0 ] || die "all boxes are off in $file"
+  BOXES=("${keep[@]}")
+}
+
+cfg() { local k=$1.$2; if [ -n "${CFG[$k]+x}" ]; then printf %s "${CFG[$k]}"; else printf %s "${CFG[$2]}"; fi; }
+is_box() { local b; for b in "${BOXES[@]}"; do [ "$b" = "$1" ] && return 0; done; return 1; }
+need_box() { is_box "$1" || die "no box '$1'. Boxes: ${BOXES[*]}"; }
+dest() { local d; d=$(cfg "$1" ssh); printf %s "${d:-$1}"; }
+
+# One small program per box: git, rsync and this script use the same options.
+ssh_program() {
+  local p=$tmp/ssh-$1 opts ctl=${XDG_RUNTIME_DIR:-$HOME/.cache}/fleet
+  if [ ! -x "$p" ]; then
+    mkdir -p -m 700 "$ctl"
+    read -ra opts <<<"$(cfg "$1" ssh_options)"
+    opts+=(-o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+      -o ControlMaster=auto -o "ControlPath=$ctl/%C" -o ControlPersist=60)
+    { echo '#!/usr/bin/env bash'; printf 'exec ssh'; printf ' %q' "${opts[@]}"; echo ' "$@"'; } >"$p.$BASHPID"
+    chmod +x "$p.$BASHPID"; mv -f "$p.$BASHPID" "$p"
+  fi
+  printf %s "$p"
+}
+
+# on BOX box_function ARGS...: all text goes through stdin, so the login shell of
+# the box never reads our quotes. LIMIT is the time limit in seconds.
+on() {
+  local box=$1 k to=(bash -s); shift
+  [ "$box" = local ] || to=("$(ssh_program "$box")" "$(dest "$box")" bash -s)
+  {
+    for k in $KEYS; do printf 'B_%s=%q\n' "$k" "$(cfg "$box" "$k")"; done
+    printf 'set -- __box'; printf ' %q' "$@"; echo; cat "$self"
+  } | timeout "${LIMIT:-60}" "${to[@]}"
+}
+
+probe_all() { local b; for b in "${BOXES[@]}"; do LIMIT=20 on "$b" box_probe >"$tmp/probe-$b" 2>/dev/null & done; wait; }
+
+# Boxes with room, best first: a free place, then free cores less the disk wait.
+rank() {
+  local first=$1 b P cores load memf memt pc pi pm disk places run wait recent hold left prot free full
+  probe_all
+  for b in "${BOXES[@]}"; do
+    IFS=$'\t' read -r P cores load memf memt pc pi pm disk places run wait recent hold left prot <"$tmp/probe-$b"
+    [ "${P:-}" = P ] || { say "$b does not answer"; continue; }
+    [ "$disk" -ge "$(kib "$(cfg "$b" min_free_disk)")" ] || { say "$b has too little free disk"; continue; }
+    full=0; [ "$first" = 1 ] || [ $((run + wait)) -lt "$places" ] || full=$((1 + wait))
+    [ "$memf" -ge "$(kib "$(cfg "$b" min_free_memory)")" ] || full=$((full + 100))
+    if [ "$hold" != - ]; then
+      [ "$first" = 1 ] && full=$((full + 1000))
+      [ "${hold%\%}" -ge $((cores * 100)) ] || cores=$((${hold%\%} / 100))
+    fi
+    # The load average is slow: count jobs of the last minute as full places.
+    free=$((cores * 100 - load - recent * cores * 100 / places))
+    [ "$pi" = - ] || [ "$free" -le 0 ] || free=$((free * (100 - pi) / 100))
+    printf '%s %s %s\n' "$full" "$free" "$b"
+  done | sort -s -k1,1n -k2,2nr | cut -d' ' -f3
+}
+
+age() { local s=$1; if [ "$s" -lt 120 ]; then echo "${s}s"; elif [ "$s" -lt 7200 ]; then echo "$((s / 60))m"; else echo "$((s / 3600))h"; fi; }
+
+cmd_status() {
+  local b P cores load memf memt pc pi pm disk places run wait recent hold left prot rows="" fmt='%-12s %5s %6s %10s %5s %5s %6s %6s %7s %5s  %s\n'
+  probe_all
+  # shellcheck disable=SC2059
+  printf "$fmt" BOX CORES LOAD 'MEM FREE' CPU% IO% MEM% DISK RUNNING WAIT HOLD
+  for b in "${BOXES[@]}"; do
+    IFS=$'\t' read -r P cores load memf memt pc pi pm disk places run wait recent hold left prot <"$tmp/probe-$b"
+    [ "${P:-}" = P ] || { printf '%-12s no answer\n' "$b"; P=; continue; }
+    [ "$hold" = - ] || hold="$hold, $(age "$left") left"
+    # shellcheck disable=SC2059
+    printf "$fmt" "$b" "$cores" "$((load / 100)).$(printf %02d $((load % 100)))" "$((memf >> 20))/$((memt >> 20))G" "$pc" "$pi" "$pm" "$((disk >> 20))G" "$run/$places" "$wait" "$hold"
+    [ "$prot" = - ] || rows+="protected on $b: $prot"$'\n'
+    while IFS=$'\t' read -r P id st left cmd; do
+      [ "$P" = J ] && rows+="$(printf '%-34s %-10s %-8s %5s  %s' "$id" "$b" "$st" "$(age "$left")" "${cmd:0:70}")"$'\n'
+    done <"$tmp/probe-$b"
+  done
+  echo 'CPU%, IO% and MEM%: part of the last 10 s in which work waited for it.'
+  [ -z "$rows" ] || printf '\n%s' "$rows"
+}
+
+# Fills $tmp/send and the array gone from the difference between HEAD and the folder.
+list_changes() {
+  local f p part parts skip pats
+  read -ra pats <<<"node_modules .venv .git $(cfg "$1" exclude)"
+  gone=(); : >"$tmp/send"
+  while IFS= read -r -d '' f; do gone+=("$f"); done < <(git -C "$top" diff --name-only -z --no-renames --ignore-submodules --diff-filter=D HEAD)
+  while IFS= read -r -d '' f; do
+    case $f in */) continue ;; esac # another repository inside this one
+    skip=
+    IFS=/ read -r -d '' -a parts <<<"$f"
+    for part in "${parts[@]}"; do part=${part%$'\n'}
+      [[ $part == .env* ]] && skip=1 # always, no setting changes this
+      for p in "${pats[@]}"; do [[ $part == $p || $f == $p ]] && skip=1; done
+    done
+    if [ -n "$skip" ]; then say "not sent: $f"; else printf '%s\0' "$f" >>"$tmp/send"; fi
+  done < <(git -C "$top" diff --name-only -z --no-renames --ignore-submodules --diff-filter=d HEAD
+    git -C "$top" ls-files -z --others --exclude-standard)
+}
+
+send_files() { # BOX WORK BARE
+  local box=$1 work=$2 bare=$3 at="" try rsh=()
+  if [ "$box" != local ]; then
+    at="$(dest "$box"):"; rsh=(-e "$(ssh_program "$box")")
+    export GIT_SSH GIT_SSH_VARIANT=ssh; GIT_SSH=$(ssh_program "$box"); unset GIT_SSH_COMMAND
+  fi
+  timeout 600 git -C "$top" push -q --force --no-verify "$at$bare" "$sha:refs/fleet/$(basename "$work")" >&2 || return 1
+  for try in 1 2; do # a file can go away between the list and the copy
+    list_changes "$box" 2>"$tmp/skipped"
+    [ $try = 1 ] && cat "$tmp/skipped" >&2
+    LIMIT=300 on "$box" box_prep "$id" "$sha" ${gone[@]+"${gone[@]}"} || return 1
+    [ -s "$tmp/send" ] || return 0
+    timeout 600 rsync -a --from0 --files-from="$tmp/send" ${rsh[@]+"${rsh[@]}"} "$top/" "$at$work/" && return 0
+  done
+  return 1
+}
+
+cancel() { # CODE: Ctrl-C, a timeout or a closed pipe must not leave work on a box
+  trap '' INT TERM HUP
+  if [ -n "${job_box:-}" ]; then say "stopping $id on $job_box"; LIMIT=40 on "$job_box" box_stop "$id"; fi
+  exit "$1"
+}
+
+# Shows the log until the job ends. A lost connection starts again at the same byte.
+follow() {
+  local box=$1 id=$2 lost=0 rc code since
+  : >"$tmp/log"
+  while :; do
+    since=$SECONDS
+    { LIMIT=86400 on "$box" box_follow "$id" "$(stat -c %s "$tmp/log")" 1 2>/dev/null | tee -a "$tmp/log"
+      p=("${PIPESTATUS[@]}"); [ "${p[1]}" = 0 ] || exit 99; exit "${p[0]}"; } &
+    wait $!; rc=$?
+    case $rc in
+      0) code=$(on "$box" box_code "$id"); [[ $code =~ ^[0-9]+$ ]] && exit "$code" ;;
+      3) die "job $id ended without a result (was $box started again?)" ;;
+      99) cancel 141 ;;
+    esac
+    [ $((SECONDS - since)) -lt 60 ] || lost=0
+    lost=$((lost + 1))
+    [ $lost -le 60 ] || die "$box does not answer. The job can still run there: fleet logs $id"
+    [ $lost = 1 ] && say "lost the connection to $box, trying again"
+    sleep "${FLEET_RETRY_SECONDS:-5}" & wait $!
+  done
+}
+
+guard() { # a mistake guard, not a sandbox
+  local text=" $* " p
+  [[ $text =~ [^A-Za-z](systemctl|service|docker|podman|kill|pkill|killall)[[:space:]] ]] || return 0
+  for p in $(cfg "$box" protect); do
+    [[ $text != *"${p%.*}"* ]] || die "$p is protected on $box. fleet does not run this command."
+  done
+}
+
+cmd_run() {
+  local want=auto first=0 fresh=0 detach=0 here="" memory="" out work bare box order name repo checkout started=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --box) want=${2:-}; shift 2 || die "--box needs a name" ;;
+      --memory) memory=${2:-}; shift 2 || die "--memory needs a size" ;;
+      --first) first=1; shift ;;
+      --fresh) fresh=1; shift ;;
+      --detach) detach=1; shift ;;
+      --here) here=$PWD; shift ;;
+      --) shift; break ;;
+      *) die "unknown option '$1'. Put -- before the command." ;;
+    esac
+  done
+  [ $# -gt 0 ] || die "no command. Example: fleet run -- npm test"
+  [ -z "$memory" ] || [[ $memory =~ ^[1-9][0-9]*[MG]$ ]] || die "--memory must look like 4G"
+  if [ -n "$here" ]; then
+    case $want in auto | local) want=local ;; *) die "--here works on this computer only" ;; esac
+    name=$(basename "$here") repo="" checkout="" sub=""
+  else
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git checkout. Use --here to run in this folder."
+    sub=$(git rev-parse --show-prefix)
+    sha=$(git rev-parse -q --verify HEAD) || die "this checkout has no commit yet"
+    name=$(basename "$top")
+    repo=$(git rev-parse --path-format=absolute --git-common-dir | cat - /etc/hostname 2>/dev/null | sha256sum | cut -c1-10)
+    checkout=$(cat - /etc/hostname 2>/dev/null <<<"$top" | sha256sum | cut -c1-10)
+    # From a git hook, git sets GIT_DIR and more. They must not reach the copies.
+    # shellcheck disable=SC2046
+    unset $(git rev-parse --local-env-vars)
+  fi
+  if [ "$want" = auto ]; then order=$(rank "$first"); else need_box "$want"; order=$want; fi
+  name=${name//[^A-Za-z0-9_-]/-}
+  trap 'cancel 130' INT; trap 'cancel 143' TERM HUP
+  for box in $order; do
+    guard "$@"
+    [ -z "$memory" ] || CFG[$box.memory]=$memory
+    id=${name:0:20}-$(date +%H%M%S)-$(printf %04x $RANDOM)
+    job_box=$box
+    if out=$(on "$box" box_begin "$id" "$repo" "$checkout" "$first" "$fresh" "$here" "$sub" "$@"); then
+      work=$(sed -n 's/^work=//p' <<<"$out") bare=$(sed -n 's/^bare=//p' <<<"$out")
+      if [ -n "$here" ] || send_files "$box" "$work" "$bare"; then started=1; break; fi
+      say "cannot copy the files to $box"
+      LIMIT=40 on "$box" box_stop "$id" 2>/dev/null
+    else
+      say "cannot start on $box"
+    fi
+    job_box=
+  done
+  [ -n "$started" ] || die "no box can take this job"
+  # From here the job can run. Never start it on a second box.
+  local n
+  for n in 1 2 3 4 5; do on "$box" box_go "$id" && break; [ $n = 5 ] && cancel 75; sleep $((n * 2)); done
+  say "job $id on $box"
+  if [ $detach = 1 ]; then echo "$id"; exit 0; fi
+  follow "$box" "$id"
+}
+
+find_job() {
+  [[ $1 =~ ^[A-Za-z0-9_-]+$ ]] || die "not a job name: $1"
+  for box in "${BOXES[@]}"; do LIMIT=20 on "$box" box_has "$1" 2>/dev/null && return 0; done
+  die "no job $1 on: ${BOXES[*]}"
+}
+
+cmd_logs() {
+  local wait=0 box id=""
+  while [ $# -gt 0 ]; do case $1 in -f | --follow) wait=1 ;; *) id=$1 ;; esac; shift; done
+  [ -n "$id" ] || die "which job? See: fleet status"
+  find_job "$id"
+  if [ $wait = 1 ]; then follow "$box" "$id"; fi
+  on "$box" box_follow "$id" 0 0
+}
+
+cmd_stop() { [ $# = 1 ] || die "which job? See: fleet status"; local box; find_job "$1"; on "$box" box_stop "$1"; }
+
+cmd_hold() { # hold|release
+  local what=$1 want=local dry=0 secs=3600 cpu="" slice="" b bad=0 targets; shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --box) want=${2:-} ;;
+      --for)
+        [[ ${2:-} =~ ^([1-9][0-9]{0,5})([smh])$ ]] || die "--for must look like 30m"
+        case ${BASH_REMATCH[2]} in s) secs=1 ;; m) secs=60 ;; h) secs=3600 ;; esac
+        secs=$((secs * BASH_REMATCH[1])); [ $secs -le 21600 ] || die "the longest hold is 6h" ;;
+      --cpu) cpu=${2:-} ;;
+      --slice) slice=${2:-} ;;
+      --dry-run) dry=1; shift; continue ;;
+      *) die "unknown option '$1'" ;;
+    esac
+    shift 2 || die "an option has no value"
+  done
+  if [ "$want" = all ]; then targets=("${BOXES[@]}"); else need_box "$want"; targets=("$want"); fi
+  for b in "${targets[@]}"; do
+    if [ "$what" = hold ]; then on "$b" box_hold "$dry" "$secs" "$cpu" "$slice"; else on "$b" box_release "$dry" "$slice"; fi ||
+      { say "$what did not work on $b"; bad=75; }
+  done
+  exit $bad
+}
+
+usage() {
+  cat <<'U'
+fleet status                         all boxes and jobs in one table
+fleet run [options] -- <command>     run it for this git checkout, show the log, return its exit code
+  --box auto|<name>   auto (default): the box with the most room
+  --first             release check: takes no place, normal priority, not beside a hold
+  --memory 4G         memory limit of this job
+  --fresh             install the packages again
+  --detach            print the job name and return
+  --here              run in this folder on this computer, without a copy
+fleet logs [-f] <job>                show the log of a job
+fleet stop <job>                     stop a job that fleet started
+fleet hold [--box <name>|all] [--for 60m] [--cpu 300%] [--slice app.slice] [--dry-run]
+fleet release [--box <name>|all] [--slice app.slice] [--dry-run]
+Config: ~/.config/fleet/config (or $FLEET_CONFIG). Without it: this computer only.
+Exit code 75: fleet itself failed.
+U
+}
+
+main() {
+  if [ "${1:-}" = __box ]; then
+    shift
+    # shellcheck disable=SC2046
+    unset $(git rev-parse --local-env-vars 2>/dev/null)
+    box_root; "$@"; exit
+  fi
+  self=$(readlink -f "${BASH_SOURCE[0]}")
+  local what=${1:-help}; [ $# -eq 0 ] || shift
+  case $what in help | -h | --help) usage; exit 0 ;; esac
+  load_config
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-client.XXXXXX") || die "no temporary folder"
+  trap 'rm -rf -- "$tmp"' EXIT
+  case $what in
+    status) cmd_status ;;
+    run) cmd_run "$@" ;;
+    logs) cmd_logs "$@" ;;
+    stop) cmd_stop "$@" ;;
+    hold | release) cmd_hold "$what" "$@" ;;
+    *) usage >&2; exit 64 ;;
+  esac
+}
+
+main "$@" </dev/null; exit

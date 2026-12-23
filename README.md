@@ -507,12 +507,44 @@ is the list of prompt and permission fixes worth doing first.
 [security-audit skill](https://github.com/cloudflare/security-audit-skill)
 (MIT) into `~/.config/opencode/skills/`, pinned to a reviewed commit
 (override with `SECURITY_AUDIT_REV`). Ask the critic or oracle for a
-security review and opencode loads it.
+security review and opencode loads it. The same script installs the
+[fleet](#fleet-many-agents-more-than-one-computer) skill of this repo. Give a
+name to install one of them.
 
 `opencode.jsonc` carries a disabled `executor` MCP entry
 ([executor](https://github.com/UsefulSoftwareCo/executor), MIT). It is off
 by default. To try it, `npm i -g executor@1.6.11`, set `"enabled": true`,
 and compare `oc-fusion turns` before and after.
+
+## fleet (many agents, more than one computer)
+
+When many agents work on one repo, tests and builds fill one computer while
+another one has no work. `skills/fleet` is a skill in the open Agent Skills
+format plus one bash script, `bin/fleet`. The skill tells an agent when to use
+which computer. The script does the work, with no daemon:
+
+- `fleet status` shows cores, load, free memory, disk wait and jobs of all
+  boxes in one table.
+- `fleet run -- npm test` copies the commit and the open changes to the box
+  with the most room, runs the command under a memory limit, shows the output
+  and returns the exit code. A lost connection does not stop the job.
+- `fleet hold` limits the CPU of agent jobs while CI runs, with an end time.
+
+Setup: put `bin/` on your PATH, then copy `skills/fleet/config.example` to
+`~/.config/fleet/config` and name your boxes. With no config, fleet uses this
+computer only. Install the skill with `scripts/install-skills.sh fleet`. For
+Claude Code, set `OPENCODE_SKILLS_DIR=~/.claude/skills` for that command.
+
+A box needs Linux, bash 4.4, git, rsync, flock and ssh with a key. The memory
+and CPU limits need a systemd user manager. Run `loginctl enable-linger` on a
+box where nobody stays logged in. fleet writes only below its `root` folder
+(`~/.cache/fleet`), and below `tmp` when you set it.
+
+Why a skill and not an opencode plugin: a plugin works in opencode only, and
+the hard part is a shell command that every agent and every CI job can call.
+Why not GNU parallel, which can also pick a remote host by load: it does not
+copy a dirty checkout, keep one folder for each run, continue after a lost
+connection or limit memory.
 
 ## CI
 
@@ -735,6 +767,8 @@ bin/oc                     entry point
 bin/oc-fusion              panel CLI + doctor + usage + turns + graft forwarder
 bin/oc-server              background server check and restart
 bin/oc-turns               wasted-turn report
+bin/fleet                  runs commands on the computer with the most room
+skills/fleet/              the fleet skill, its script and a config example
 gate/                      strata-gate proxy and its user unit
 scripts/                   privacy scan, skill installer
 examples/llama-server.service  example local-server unit
